@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wxclaw"
+version = "0.1.0"
+description = "Thin OpenClaw-free WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge CLI."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.12"
+keywords = [
+    "wechat",
+    "ilink",
+    "clawbot",
+    "orca",
+    "webhook",
+    "bridge",
+    "multi-agent",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Communications :: Chat",
+    "Topic :: Security",
+]
+dependencies = [
+    "cryptography>=42.0.0",
+    "qrcode>=7.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+wxclaw = "wxclaw.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["wxclaw"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

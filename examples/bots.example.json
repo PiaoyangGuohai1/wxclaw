@@ -1,0 +1,23 @@
+{
+  "replace_defaults": false,
+  "bots": {
+    "front": {
+      "display": "Front",
+      "orca_target": "bot:front-desk",
+      "auto_header": false,
+      "aliases": ["front-desk", "bot:front-desk"]
+    },
+    "assistant": {
+      "display": "Assistant",
+      "orca_target": "bot:assistant",
+      "auto_header": true,
+      "aliases": ["bot:assistant"]
+    },
+    "work": {
+      "display": "Work",
+      "orca_target": "bot:work-assistant",
+      "auto_header": true,
+      "aliases": ["bot:work-assistant"]
+    }
+  }
+}
