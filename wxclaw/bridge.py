@@ -2023,7 +2023,7 @@ class BridgeDaemon:
                 latest_snap = self.state_store.load()
                 effective_ref_text = qinfo.ref_text
                 if not effective_ref_text and qinfo.ref_ids:
-                    matched_out = StateStore.match_outbound_by_ref(latest_snap, qinfo.ref_ids, "")
+                    matched_out = self.state_store.resolve_outbound_by_ref(latest_snap, qinfo.ref_ids, "")
                     if matched_out and matched_out.get("text_preview"):
                         effective_ref_text = str(matched_out["text_preview"]).strip()
                     else:
@@ -2135,7 +2135,7 @@ class BridgeDaemon:
 
         bots_cfg = self._effective_bots_config_path()
         if combined_ref_ids:
-            exact_out = StateStore.match_outbound_by_ref(snap, combined_ref_ids, "")
+            exact_out = self.state_store.resolve_outbound_by_ref(snap, combined_ref_ids, "")
             if exact_out is not None:
                 matched_outbound = _enrich_matched_outbound(
                     exact_out,
@@ -2150,6 +2150,8 @@ class BridgeDaemon:
                         "timestamp": str(exact_in.get("timestamp") or ""),
                         "text_preview": str(exact_in.get("text_preview") or ""),
                     }
+                    if "text" in exact_in:
+                        matched_inbound["text"] = str(exact_in.get("text") or "")
 
         if matched_outbound is None and matched_inbound is None and combined_ref_text:
             fuzzy_out = StateStore.match_outbound_by_quote(snap, combined_ref_text)

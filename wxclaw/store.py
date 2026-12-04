@@ -11,6 +11,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -29,8 +30,15 @@ DEFAULT_INBOX_ROOT = DEFAULT_STATE_DIR / "inbox"
 
 MAX_PROCESSED_IDS = 2000
 MAX_STORED_MESSAGES = 500
+# Hot-path memory window: `load()` hydrates only the newest N rows (see MAX_OUTBOUND_RETENTION
+# for the separate durable on-disk cap — the two MUST stay distinct).
 MAX_OUTBOUND_HISTORY = 100
+# Durable on-disk ledger: keep up to 50,000 rows AND a 90-day window so quoted replies
+# older than the 100-row hot window still resolve by ID. Pruned by seq lower-bound, never wiped.
+MAX_OUTBOUND_RETENTION = 50000
+OUTBOUND_RETENTION_DAYS = 90
 OUTBOUND_PREVIEW_MAX_CHARS = 300
+MAX_OUTBOUND_TEXT_CHARS = 16000
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
 TERMINAL_MESSAGE_STATUSES = frozenset(
@@ -94,6 +102,7 @@ CREATE TABLE IF NOT EXISTS outbound_history (
 CREATE INDEX IF NOT EXISTS idx_outbound_sent_at ON outbound_history(sent_at);
 CREATE INDEX IF NOT EXISTS idx_outbound_from_bot ON outbound_history(from_bot);
 CREATE INDEX IF NOT EXISTS idx_outbound_reply_to ON outbound_history(in_reply_to_msg_id);
+CREATE INDEX IF NOT EXISTS idx_outbound_chat_id ON outbound_history(chat_id);
 
 CREATE TABLE IF NOT EXISTS outbound_ref_ids (
     ref_id TEXT PRIMARY KEY,
@@ -122,6 +131,11 @@ class DaemonAlreadyRunningError(RuntimeError):
 
 def now_local_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _epoch_to_local_iso(epoch: float) -> str:
+    local_tz = datetime.now().astimezone().tzinfo
+    return datetime.fromtimestamp(float(epoch), tz=local_tz).isoformat(timespec="seconds")
 
 
 def sanitize_filename(raw_name: str | None, default: str = "attachment.bin") -> str:
@@ -541,10 +555,11 @@ class StateStore:
                 pass
 
         out_rows = conn.execute(
-            "SELECT payload_json FROM outbound_history ORDER BY seq ASC"
+            "SELECT payload_json FROM outbound_history ORDER BY seq DESC LIMIT ?",
+            (MAX_OUTBOUND_HISTORY,),
         ).fetchall()
         outbound_history: list[dict[str, Any]] = []
-        for r in out_rows:
+        for r in reversed(out_rows):
             try:
                 parsed = json.loads(str(r["payload_json"]))
                 if isinstance(parsed, dict):
@@ -569,6 +584,121 @@ class StateStore:
             sender_contexts=sender_contexts,
             outbound_history=outbound_history[-MAX_OUTBOUND_HISTORY:],
         )
+
+    @staticmethod
+    def _merge_outbound_history_conn(
+        conn: sqlite3.Connection,
+        outbound_history: Sequence[dict[str, Any]],
+    ) -> None:
+        """Append in-memory outbound rows that are not already on disk (deduped by ref_id).
+
+        The hot-path `load()` only hydrates the newest 100 rows, so a later full `save()`
+        must not treat the in-memory list as the complete ledger. Rows whose server/client
+        IDs already exist in `outbound_ref_ids` are skipped; genuinely new rows are inserted
+        in order, preserving the durable 90-day table.
+        """
+        for entry in outbound_history:
+            if not isinstance(entry, dict):
+                continue
+            cids = [str(x).strip() for x in (entry.get("client_ids") or []) if str(x).strip()]
+            sids = [
+                str(x).strip()
+                for x in (entry.get("server_message_ids") or [])
+                if str(x).strip() and str(x).strip() != "0"
+            ]
+            ref_ids = [*sids, *cids]
+            if ref_ids:
+                placeholders = ",".join("?" for _ in ref_ids)
+                existing = conn.execute(
+                    f"SELECT 1 FROM outbound_ref_ids WHERE ref_id IN ({placeholders}) LIMIT 1",
+                    tuple(ref_ids),
+                ).fetchone()
+                if existing is not None:
+                    continue
+            else:
+                existing_no_id = conn.execute(
+                    """
+                    SELECT 1 FROM outbound_history
+                    WHERE sent_at = ? AND from_bot = ? AND chat_id = ? AND text_preview = ?
+                    LIMIT 1
+                    """,
+                    (
+                        str(entry.get("sent_at") or ""),
+                        str(entry.get("from_bot") or ""),
+                        str(entry.get("chat_id") or ""),
+                        str(entry.get("text_preview") or ""),
+                    ),
+                ).fetchone()
+                if existing_no_id is not None:
+                    continue
+            cur = conn.execute(
+                """
+                INSERT INTO outbound_history(
+                    sent_at, in_reply_to_msg_id, from_bot, chat_id, task_title, text_preview,
+                    client_ids_json, server_message_ids_json, payload_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(entry.get("sent_at") or ""),
+                    str(entry.get("in_reply_to_msg_id") or ""),
+                    str(entry.get("from_bot") or ""),
+                    str(entry.get("chat_id") or ""),
+                    str(entry.get("task_title") or ""),
+                    str(entry.get("text_preview") or ""),
+                    json.dumps(cids, ensure_ascii=False),
+                    json.dumps(sids, ensure_ascii=False),
+                    json.dumps(entry, ensure_ascii=False),
+                ),
+            )
+            seq_id = int(cur.lastrowid or 0)
+            for ref_id in ref_ids:
+                conn.execute(
+                    "INSERT OR REPLACE INTO outbound_ref_ids(ref_id, outbound_seq) VALUES(?, ?)",
+                    (ref_id, seq_id),
+                )
+
+    @staticmethod
+    def _prune_outbound_history_conn(
+        conn: sqlite3.Connection,
+        *,
+        now_epoch: float | None = None,
+    ) -> None:
+        """Incrementally prune the durable ledger by a `seq < lower_bound` delete.
+
+        Retention keeps whichever is more restrictive of the 50,000-row count cap and the
+        90-day time window, then deletes `outbound_ref_ids` and `outbound_history` below the
+        retained lower-bound seq. This replaces the old full-table `NOT IN` scans.
+        """
+        row = conn.execute("SELECT MAX(seq) AS mx, COUNT(*) AS cnt FROM outbound_history").fetchone()
+        if row is None or row["mx"] is None:
+            return
+        count = int(row["cnt"] or 0)
+
+        count_bound_seq = 0
+        if count > MAX_OUTBOUND_RETENTION:
+            cutoff_row = conn.execute(
+                "SELECT seq FROM outbound_history ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                (MAX_OUTBOUND_RETENTION - 1,),
+            ).fetchone()
+            if cutoff_row is not None:
+                count_bound_seq = int(cutoff_row["seq"])
+
+        ref_now = time.time() if now_epoch is None else float(now_epoch)
+        cutoff_iso = _epoch_to_local_iso(ref_now - OUTBOUND_RETENTION_DAYS * 86400.0)
+        time_row = conn.execute(
+            "SELECT MIN(seq) AS min_seq FROM outbound_history WHERE sent_at = '' OR sent_at >= ?",
+            (cutoff_iso,),
+        ).fetchone()
+        if time_row and time_row["min_seq"] is not None:
+            time_bound_seq = int(time_row["min_seq"])
+        else:
+            time_bound_seq = int(row["mx"]) + 1
+
+        lower_bound = max(count_bound_seq, time_bound_seq)
+        if lower_bound <= 0:
+            return
+        conn.execute("DELETE FROM outbound_ref_ids WHERE outbound_seq < ?", (lower_bound,))
+        conn.execute("DELETE FROM outbound_history WHERE seq < ?", (lower_bound,))
 
     @staticmethod
     def _write_full_state_conn(
@@ -646,42 +776,11 @@ class StateStore:
                     ),
                 )
 
-            conn.execute("DELETE FROM outbound_history;")
-            conn.execute("DELETE FROM outbound_ref_ids;")
-            for entry in state.outbound_history[-MAX_OUTBOUND_HISTORY:]:
-                if not isinstance(entry, dict):
-                    continue
-                cids = [str(x).strip() for x in (entry.get("client_ids") or []) if str(x).strip()]
-                sids = [
-                    str(x).strip()
-                    for x in (entry.get("server_message_ids") or [])
-                    if str(x).strip() and str(x).strip() != "0"
-                ]
-                cur = conn.execute(
-                    """
-                    INSERT INTO outbound_history(
-                        sent_at, in_reply_to_msg_id, from_bot, chat_id, task_title, text_preview,
-                        client_ids_json, server_message_ids_json, payload_json
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(entry.get("sent_at") or ""),
-                        str(entry.get("in_reply_to_msg_id") or ""),
-                        str(entry.get("from_bot") or ""),
-                        str(entry.get("chat_id") or ""),
-                        str(entry.get("task_title") or ""),
-                        str(entry.get("text_preview") or ""),
-                        json.dumps(cids, ensure_ascii=False),
-                        json.dumps(sids, ensure_ascii=False),
-                        json.dumps(entry, ensure_ascii=False),
-                    ),
-                )
-                seq_id = int(cur.lastrowid or 0)
-                for ref_id in (*sids, *cids):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO outbound_ref_ids(ref_id, outbound_seq) VALUES(?, ?)",
-                        (ref_id, seq_id),
-                    )
+            # NEVER wipe outbound_history / outbound_ref_ids here: a full save() must preserve
+            # the 90-day durable ledger. Merge only genuinely new in-memory rows (deduped by
+            # ref_id against what is already on disk), then prune by seq lower-bound.
+            StateStore._merge_outbound_history_conn(conn, state.outbound_history)
+            StateStore._prune_outbound_history_conn(conn)
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -903,11 +1002,8 @@ class StateStore:
                             rec = json.loads(str(row["payload_json"]))
                             if isinstance(rec, dict):
                                 rec["status"] = status
-                                if status in FULL_TEXT_RETENTION_STATUSES:
-                                    if text is not None:
-                                        rec["text"] = text
-                                else:
-                                    rec.pop("text", None)
+                                if text is not None:
+                                    rec["text"] = text
                                 if inbox_dir:
                                     rec["inbox_dir"] = inbox_dir
                                 if dead_letter_path:
@@ -957,7 +1053,7 @@ class StateStore:
         sent_at: str = "",
         thread_key: str = "",
     ) -> dict[str, Any]:
-        """Incremental single-row WAL append into `outbound_history` (cap 100) + `outbound_ref_ids`."""
+        """Incremental single-row WAL append into durable 90-day `outbound_history` + `outbound_ref_ids`."""
         record = self._build_outbound_entry(
             in_reply_to_msg_id=in_reply_to_msg_id,
             client_ids=client_ids,
@@ -1034,7 +1130,6 @@ class StateStore:
                                 if new_status == "queued":
                                     new_status = "delivered"
                                     mrec["status"] = "delivered"
-                                    mrec.pop("text", None)
                                 conn.execute(
                                     "UPDATE messages SET status = ?, payload_json = ? WHERE msg_id = ?",
                                     (new_status, json.dumps(mrec, ensure_ascii=False), target_mid),
@@ -1045,22 +1140,7 @@ class StateStore:
                                         (target_mid,),
                                     )
 
-                    conn.execute(
-                        """
-                        DELETE FROM outbound_ref_ids WHERE outbound_seq NOT IN (
-                            SELECT seq FROM outbound_history ORDER BY seq DESC LIMIT ?
-                        )
-                        """,
-                        (MAX_OUTBOUND_HISTORY,),
-                    )
-                    conn.execute(
-                        """
-                        DELETE FROM outbound_history WHERE seq NOT IN (
-                            SELECT seq FROM outbound_history ORDER BY seq DESC LIMIT ?
-                        )
-                        """,
-                        (MAX_OUTBOUND_HISTORY,),
-                    )
+                    self._prune_outbound_history_conn(conn)
                     conn.execute(
                         "INSERT INTO meta(key, value) VALUES('updated_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (now_local_iso(),),
@@ -1115,6 +1195,245 @@ class StateStore:
         """Return True if `msg_id` (or any merged `extra_msg_ids`) has already been replied to."""
         candidates = [str(x).strip() for x in (msg_id, *extra_msg_ids) if str(x).strip()]
         return bool(self.replied_msg_ids(candidates))
+
+    def resolve_outbound_by_ref(
+        self,
+        state: BridgeState,
+        ref_ids: Sequence[str],
+        ref_text: str = "",
+    ) -> dict[str, Any] | None:
+        """Resolve a quoted outbound reply, falling back to the indexed DB on a hot-window miss.
+
+        First tries the in-memory 100-row window (fast path). If the quoted ID is older than
+        that window, query the indexed `outbound_ref_ids` + `outbound_history` tables directly
+        for millisecond-accurate routing across the full 90-day ledger. Text-only fuzzy quotes
+        stay in-memory (DB rows carry no additional fuzzy signal beyond the hot window).
+        """
+        in_mem = StateStore.match_outbound_by_ref(state, ref_ids, ref_text)
+        if in_mem is not None:
+            return in_mem
+
+        clean_ids = [
+            str(x).strip()
+            for x in (ref_ids or ())
+            if str(x).strip() and str(x).strip() != "0"
+        ]
+        if not clean_ids:
+            return None
+
+        with self._lock:
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return None
+            conn = self._open_sqlite_conn()
+            try:
+                placeholders = ",".join("?" for _ in clean_ids)
+                row = conn.execute(
+                    f"""
+                    SELECT h.payload_json AS payload_json
+                    FROM outbound_ref_ids r
+                    JOIN outbound_history h ON h.seq = r.outbound_seq
+                    WHERE r.ref_id IN ({placeholders})
+                    ORDER BY h.seq DESC
+                    LIMIT 1
+                    """,
+                    tuple(clean_ids),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None or not row["payload_json"]:
+            return None
+        try:
+            parsed = json.loads(str(row["payload_json"]))
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _normalize_chat_id(raw: str | None) -> str:
+        s = (raw or "").strip()
+        for pfx in ("orca_session_id:", "chat:"):
+            if s.lower().startswith(pfx):
+                s = s[len(pfx) :].strip()
+        return s
+
+    @staticmethod
+    def _inbound_to_history_item(irec: Mapping[str, Any], *, default_chat_id: str = "") -> dict[str, Any]:
+        return {
+            "direction": "inbound",
+            "timestamp": str(irec.get("timestamp") or ""),
+            "msg_id": str(irec.get("msg_id") or ""),
+            "in_reply_to_msg_id": "",
+            "from_bot": "",
+            "chat_id": str(irec.get("chat_id") or default_chat_id or ""),
+            "task_title": "",
+            "text": str(irec.get("text") if "text" in irec else irec.get("text_preview") or ""),
+            "media_paths": list(irec.get("media_paths") or []),
+        }
+
+    @staticmethod
+    def _outbound_to_history_item(orec: Mapping[str, Any]) -> dict[str, Any]:
+        sids = [str(x) for x in (orec.get("server_message_ids") or []) if str(x)]
+        cids = [str(x) for x in (orec.get("client_ids") or []) if str(x)]
+        out_id = sids[0] if sids else (cids[0] if cids else "")
+        return {
+            "direction": "outbound",
+            "timestamp": str(orec.get("sent_at") or ""),
+            "msg_id": out_id,
+            "in_reply_to_msg_id": str(orec.get("in_reply_to_msg_id") or ""),
+            "from_bot": str(orec.get("from_bot") or ""),
+            "chat_id": str(orec.get("chat_id") or ""),
+            "task_title": str(orec.get("task_title") or ""),
+            "text": str(orec.get("text") if "text" in orec else orec.get("text_preview") or ""),
+            "media_paths": [],
+        }
+
+    def query_chat_history(
+        self,
+        chat_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Read-only chronological query combining inbound `messages` + `outbound_history`."""
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        raw_chat = (chat_id or "").strip()
+        want_chat = self._normalize_chat_id(raw_chat)
+
+        with self._lock:
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return []
+            conn = self._open_sqlite_conn()
+            try:
+                ranked: list[tuple[str, int, int, dict[str, Any]]] = []
+                if want_chat:
+                    chat_variants = tuple(
+                        dict.fromkeys(
+                            [raw_chat, want_chat, f"chat:{want_chat}", f"orca_session_id:{want_chat}"]
+                        )
+                    )
+                    ph = ",".join("?" for _ in chat_variants)
+                    out_rows = conn.execute(
+                        f"""
+                        SELECT seq, in_reply_to_msg_id, payload_json
+                        FROM outbound_history
+                        WHERE chat_id IN ({ph})
+                        ORDER BY seq DESC
+                        """,
+                        chat_variants,
+                    ).fetchall()
+
+                    reply_targets: set[str] = set()
+                    out_seqs_for_chat: set[int] = set()
+                    for idx, r in enumerate(out_rows):
+                        oseq = int(r["seq"])
+                        out_seqs_for_chat.add(oseq)
+                        rt = str(r["in_reply_to_msg_id"] or "").strip()
+                        if rt:
+                            reply_targets.add(rt)
+                        if idx < cap:
+                            try:
+                                orec = json.loads(str(r["payload_json"]))
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(orec, dict):
+                                item_o = self._outbound_to_history_item(orec)
+                                ranked.append((item_o["timestamp"], 1, oseq, item_o))
+
+                    if reply_targets:
+                        r_ph = ",".join("?" for _ in reply_targets)
+                        alt_rows = conn.execute(
+                            f"SELECT msg_id FROM message_alt_ids WHERE alt_id IN ({r_ph})",
+                            tuple(reply_targets),
+                        ).fetchall()
+                        for ar in alt_rows:
+                            reply_targets.add(str(ar["msg_id"]))
+
+                    in_rows = conn.execute(
+                        "SELECT seq, msg_id, payload_json FROM messages ORDER BY seq DESC"
+                    ).fetchall()
+                    for r in in_rows:
+                        mid = str(r["msg_id"])
+                        try:
+                            irec = json.loads(str(r["payload_json"]))
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(irec, dict):
+                            continue
+                        all_mids = {mid, *(str(x).strip() for x in (irec.get("msg_ids") or []) if str(x).strip())}
+                        matched = bool(all_mids & reply_targets)
+                        if not matched and self._normalize_chat_id(str(irec.get("chat_id") or "")) == want_chat:
+                            matched = True
+                        if not matched:
+                            ref_ids = [
+                                str(x).strip()
+                                for x in (irec.get("ref_ids") or [])
+                                if str(x).strip() and str(x).strip() != "0"
+                            ]
+                            if ref_ids:
+                                rf_ph = ",".join("?" for _ in ref_ids)
+                                ref_hit = conn.execute(
+                                    f"SELECT outbound_seq FROM outbound_ref_ids WHERE ref_id IN ({rf_ph})",
+                                    tuple(ref_ids),
+                                ).fetchall()
+                                if any(int(rh["outbound_seq"]) in out_seqs_for_chat for rh in ref_hit):
+                                    matched = True
+                        if matched:
+                            item_i = self._inbound_to_history_item(irec, default_chat_id=want_chat)
+                            ranked.append((item_i["timestamp"], 0, int(r["seq"]), item_i))
+                else:
+                    out_rows = conn.execute(
+                        "SELECT seq, payload_json FROM outbound_history ORDER BY seq DESC LIMIT ?",
+                        (cap,),
+                    ).fetchall()
+                    for r in out_rows:
+                        try:
+                            orec = json.loads(str(r["payload_json"]))
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(orec, dict):
+                            item_o = self._outbound_to_history_item(orec)
+                            ranked.append((item_o["timestamp"], 1, int(r["seq"]), item_o))
+
+                    in_rows = conn.execute(
+                        "SELECT seq, msg_id, payload_json FROM messages ORDER BY seq DESC LIMIT ?",
+                        (cap,),
+                    ).fetchall()
+                    in_mids = [str(r["msg_id"]) for r in in_rows]
+                    reply_chat_map: dict[str, str] = {}
+                    if in_mids:
+                        im_ph = ",".join("?" for _ in in_mids)
+                        rc_rows = conn.execute(
+                            f"""
+                            SELECT in_reply_to_msg_id, chat_id
+                            FROM outbound_history
+                            WHERE in_reply_to_msg_id IN ({im_ph}) AND chat_id != ''
+                            ORDER BY seq DESC
+                            """,
+                            tuple(in_mids),
+                        ).fetchall()
+                        for rcr in rc_rows:
+                            rmid = str(rcr["in_reply_to_msg_id"])
+                            if rmid not in reply_chat_map:
+                                reply_chat_map[rmid] = str(rcr["chat_id"])
+
+                    for r in in_rows:
+                        mid = str(r["msg_id"])
+                        try:
+                            irec = json.loads(str(r["payload_json"]))
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(irec, dict):
+                            item_i = self._inbound_to_history_item(
+                                irec, default_chat_id=reply_chat_map.get(mid, "")
+                            )
+                            ranked.append((item_i["timestamp"], 0, int(r["seq"]), item_i))
+            finally:
+                conn.close()
+
+        ranked.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [t[3] for t in ranked[-cap:]]
 
     # ------------------------------------------------------------------
     # Phase 2: Multi-turn CLI `agent_sessions` CRUD helpers
@@ -1367,7 +1686,7 @@ class StateStore:
             entry["ref_ids"] = [str(x).strip() for x in ref_ids if str(x).strip()]
         if has_ref_signal:
             entry["has_ref_signal"] = True
-        if status in FULL_TEXT_RETENTION_STATUSES:
+        if text or status in FULL_TEXT_RETENTION_STATUSES:
             entry["text"] = text
         return entry
 
@@ -1407,6 +1726,10 @@ class StateStore:
             if s and s != "0" and s not in clean_server_ids:
                 clean_server_ids.append(s)
 
+        full_text = str(text or "")[:MAX_OUTBOUND_TEXT_CHARS]
+        if not full_text and preview:
+            full_text = preview
+
         entry_out: dict[str, Any] = {
             "sent_at": sent_at or now_local_iso(),
             "in_reply_to_msg_id": str(in_reply_to_msg_id or "").strip(),
@@ -1416,6 +1739,7 @@ class StateStore:
             "chat_id": str(chat_id or "").strip(),
             "task_title": str(task_title or "").strip(),
             "text_preview": preview,
+            "text": full_text,
         }
         clean_thread_key = str(thread_key or "").strip()
         if clean_thread_key:
@@ -1506,8 +1830,6 @@ class StateStore:
         rec = state.messages.get(msg_id)
         if isinstance(rec, dict):
             rec["status"] = status
-            if status not in FULL_TEXT_RETENTION_STATUSES:
-                rec.pop("text", None)
             if dead_letter_path:
                 rec["dead_letter_path"] = dead_letter_path
             elif status in {"delivered", "queued"}:
@@ -1567,7 +1889,7 @@ class StateStore:
         sent_at: str = "",
         thread_key: str = "",
     ) -> dict[str, Any]:
-        """Append a bounded (cap 100) outbound ledger entry for quote-routing & anti-crosstalk."""
+        """Append an outbound entry to the 100-row in-memory hot window (SQLite retains 90 days)."""
         record = StateStore._build_outbound_entry(
             in_reply_to_msg_id=in_reply_to_msg_id,
             client_ids=client_ids,

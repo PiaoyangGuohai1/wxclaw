@@ -564,3 +564,254 @@ def test_quote_routing_text_and_id_only_ref_msg_cache_and_schema_logging(
     assert sensitive_reply_phrase not in logs
     assert "tok_priv" not in logs
     assert "wh_priv" not in logs
+
+
+# ---------------------------------------------------------------------------
+# 5. 90-day durable ledger: 20,000-row benchmark (load() stays fast, out-of-100-window
+#    quote resolves by ID via indexed SQLite, save() never truncates row count)
+# ---------------------------------------------------------------------------
+
+
+def _outbound_row_count(store: StateStore) -> int:
+    conn = store._open_sqlite_conn()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM outbound_history").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_90day_ledger_20000_rows_load_fast_outofwindow_lookup_and_save_preserves(tmp_path: Path) -> None:
+    import time as _time
+
+    from wxclaw.store import _epoch_to_local_iso, now_local_iso
+
+    store = StateStore(tmp_path / "state.db")
+    total = 20_000
+    fresh_iso = now_local_iso()
+
+    for idx in range(total):
+        store.append_outbound(
+            client_ids=[f"cid_{idx}"],
+            server_message_ids=[f"svr_{idx}"],
+            from_bot="assistant" if idx % 2 == 0 else "work",
+            chat_id=f"chat_{idx}",
+            task_title=f"课题{idx}",
+            text=f"第{idx}条回复正文内容占位：" + ("分析" * 5),
+            sent_at=fresh_iso,
+        )
+
+    # Durable table holds all 20,000 rows (far beyond the 100-row hot window).
+    assert _outbound_row_count(store) == total
+
+    # Hot-path load() hydrates only the newest 100 rows and stays fast.
+    t0 = _time.perf_counter()
+    snap = store.load()
+    load_sec = _time.perf_counter() - t0
+    assert len(snap.outbound_history) == MAX_OUTBOUND_HISTORY
+    assert snap.outbound_history[-1]["server_message_ids"] == [f"svr_{total - 1}"]
+    assert snap.outbound_history[0]["server_message_ids"] == [f"svr_{total - MAX_OUTBOUND_HISTORY}"]
+    assert load_sec < 1.0, f"load() too slow on 20k ledger: {load_sec:.3f}s"
+
+    # An old ID far outside the 100-row window is a MEMORY MISS...
+    old_id = "svr_200"
+    assert StateStore.match_outbound_by_ref(snap, [old_id], "") is None
+    # ...but resolves accurately via the indexed SQLite fallback.
+    t1 = _time.perf_counter()
+    resolved = store.resolve_outbound_by_ref(snap, [old_id], "")
+    lookup_sec = _time.perf_counter() - t1
+    assert resolved is not None
+    assert resolved["task_title"] == "课题200"
+    assert resolved["from_bot"] == "assistant"
+    assert lookup_sec < 0.5, f"out-of-window ID lookup too slow: {lookup_sec:.3f}s"
+
+    # A recent in-window ID still resolves from memory.
+    recent = store.resolve_outbound_by_ref(snap, [f"svr_{total - 1}"], "")
+    assert recent is not None
+    assert recent["task_title"] == f"课题{total - 1}"
+
+    # save() of the hydrated 100-row snapshot MUST NOT truncate the durable ledger.
+    store.save(snap)
+    assert _outbound_row_count(store) == total
+    # And the old ID is still resolvable after save().
+    assert store.resolve_outbound_by_ref(store.load(), [old_id], "") is not None
+
+
+def test_90day_seq_lower_bound_incremental_prune(tmp_path: Path) -> None:
+    import time as _time
+    from wxclaw.store import _epoch_to_local_iso
+
+    now_ep = _time.time()
+    iso_120d_ago = _epoch_to_local_iso(now_ep - 120 * 86400.0)
+    iso_95d_ago = _epoch_to_local_iso(now_ep - 95 * 86400.0)
+    iso_30d_ago = _epoch_to_local_iso(now_ep - 30 * 86400.0)
+    iso_today = _epoch_to_local_iso(now_ep)
+
+    store = StateStore(tmp_path / "prune90.db")
+    store.append_outbound(
+        client_ids=["c_old_1"],
+        server_message_ids=["s_old_1"],
+        from_bot="assistant",
+        task_title="旧1",
+        text="120天前记录",
+        sent_at=iso_120d_ago,
+    )
+    store.append_outbound(
+        client_ids=["c_old_2"],
+        server_message_ids=["s_old_2"],
+        from_bot="assistant",
+        task_title="旧2",
+        text="95天前记录",
+        sent_at=iso_95d_ago,
+    )
+    store.append_outbound(
+        client_ids=["c_keep_1"],
+        server_message_ids=["s_keep_1"],
+        from_bot="assistant",
+        task_title="保留1",
+        text="30天前记录",
+        sent_at=iso_30d_ago,
+    )
+    store.append_outbound(
+        client_ids=["c_keep_2"],
+        server_message_ids=["s_keep_2"],
+        from_bot="work",
+        task_title="保留2",
+        text="当天记录",
+        sent_at=iso_today,
+    )
+
+    assert _outbound_row_count(store) == 2
+    empty_snap = BridgeState()
+    assert store.resolve_outbound_by_ref(empty_snap, ["s_old_1"], "") is None
+    assert store.resolve_outbound_by_ref(empty_snap, ["s_old_2"], "") is None
+    assert store.resolve_outbound_by_ref(empty_snap, ["s_keep_1"], "") is not None
+    assert store.resolve_outbound_by_ref(empty_snap, ["s_keep_2"], "") is not None
+
+
+def test_16kb_outbound_text_500_inbound_text_retention_and_wxclaw_history_cli(
+    tmp_path: Path,
+) -> None:
+    from wxclaw.cli import cmd_history
+    from wxclaw.store import MAX_OUTBOUND_TEXT_CHARS, MAX_STORED_MESSAGES
+
+    assert MAX_OUTBOUND_TEXT_CHARS == 16000
+    assert MAX_STORED_MESSAGES == 500
+
+    store = StateStore(tmp_path / "hist.db")
+
+    # 1. 500-row inbound text retention (survives delivery; >500 prunes oldest)
+    for idx in range(MAX_STORED_MESSAGES + 5):
+        store.upsert_inbound(
+            msg_id=f"m_in_{idx}",
+            sender_id="owner@im.wechat",
+            context_token="secret_ctx_do_not_leak",
+            timestamp=f"2026-12-05T00:00:{idx % 60:02d}+08:00",
+            text=f"Inbound full body #{idx} — " + ("内容" * 120),
+            media_paths=[],
+            status="pending",
+        )
+        store.set_delivery_status([f"m_in_{idx}"], status="delivered")
+
+    snap = store.load()
+    assert len(snap.messages) == MAX_STORED_MESSAGES
+    assert "m_in_0" not in snap.messages
+    assert "m_in_4" not in snap.messages
+    assert snap.messages["m_in_5"]["text"].startswith("Inbound full body #5 — ")
+    assert len(snap.messages["m_in_5"]["text_preview"]) == 200
+    assert len(snap.messages["m_in_5"]["text"]) > 250
+
+    # 2. 16KB outbound full text retention + chat-scoped chronological history
+    chat_a = "83e6ef54-4035-4fb1-81dc-d563c349f920"
+    chat_b = "99999999-1111-4222-8333-444444444444"
+
+    store.upsert_inbound(
+        msg_id="m_chat_a1",
+        sender_id="owner@im.wechat",
+        context_token="secret_ctx_do_not_leak",
+        timestamp="2026-12-05T09:00:01+08:00",
+        text="帮我梳理下课题 A 的完整实验方案",
+        media_paths=["/tmp/spec.pdf"],
+        status="delivered",
+    )
+    long_reply = "【Assistant｜课题A】\n" + ("实验步骤与质控指标详述\n" * 1500)  # > 16,000 chars
+    assert len(long_reply) > MAX_OUTBOUND_TEXT_CHARS
+    out_rec = store.append_outbound(
+        in_reply_to_msg_id="m_chat_a1",
+        client_ids=["c_a1"],
+        server_message_ids=["srv_a1"],
+        from_bot="assistant",
+        chat_id=chat_a,
+        task_title="课题A",
+        text=long_reply,
+        sent_at="2026-12-05T09:00:05+08:00",
+    )
+    assert len(out_rec["text_preview"]) == 300
+    assert len(out_rec["text"]) == MAX_OUTBOUND_TEXT_CHARS
+    assert "\n" in out_rec["text"]
+
+    # Unrelated chat_b turn in between
+    store.upsert_inbound(
+        msg_id="m_chat_b1",
+        sender_id="owner@im.wechat",
+        context_token="secret_ctx_do_not_leak",
+        timestamp="2026-12-05T09:01:00+08:00",
+        text="工作日报汇总",
+        media_paths=[],
+        status="delivered",
+    )
+    store.append_outbound(
+        in_reply_to_msg_id="m_chat_b1",
+        client_ids=["c_b1"],
+        server_message_ids=["srv_b1"],
+        from_bot="work",
+        chat_id=chat_b,
+        task_title="日报",
+        text="【Work｜日报】已汇总",
+        sent_at="2026-12-05T09:01:03+08:00",
+    )
+
+    # Unreplied follow-up quoting `srv_a1` in chat_a
+    store.upsert_inbound(
+        msg_id="m_chat_a2",
+        sender_id="owner@im.wechat",
+        context_token="secret_ctx_do_not_leak",
+        timestamp="2026-12-05T09:02:00+08:00",
+        text="[引用: 【Assistant｜课题A】...]\n第二步样本量设多少合适？",
+        media_paths=[],
+        status="pending",
+        ref_ids=["srv_a1"],
+    )
+
+    # Query scoped to chat_a via CLI (--json & plain text)
+    parser = build_parser()
+    j_out = io.StringIO()
+    rc_j = cmd_history(
+        parser.parse_args(
+            ["--state-path", str(store.state_path), "history", "--chat", chat_a, "--limit", "10", "--json"]
+        ),
+        state_store=store,
+        out=j_out,
+        err=io.StringIO(),
+    )
+    assert rc_j == 0
+    rows_a = json.loads(j_out.getvalue())
+    assert [(r["direction"], r["msg_id"]) for r in rows_a] == [
+        ("inbound", "m_chat_a1"),
+        ("outbound", "srv_a1"),
+        ("inbound", "m_chat_a2"),
+    ]
+    assert len(rows_a[1]["text"]) == MAX_OUTBOUND_TEXT_CHARS
+    assert "secret_ctx_do_not_leak" not in j_out.getvalue()
+
+    t_out = io.StringIO()
+    rc_t = cmd_history(
+        parser.parse_args(["--state-path", str(store.state_path), "history", "--limit", "3"]),
+        state_store=store,
+        out=t_out,
+        err=io.StringIO(),
+    )
+    assert rc_t == 0
+    txt = t_out.getvalue()
+    assert "OUT bot=work" in txt
+    assert "IN  msg_id=m_chat_a2" in txt
+    assert "secret_ctx_do_not_leak" not in txt

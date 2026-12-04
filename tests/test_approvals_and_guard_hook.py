@@ -528,3 +528,153 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
     # Shared GitHub Actions macOS VMs have ~90-150ms Python startup overhead vs ~30ms locally.
     budget_ms = 500.0 if os.environ.get("CI") else 60.0
     assert min(timings_ms) < budget_ms
+
+
+def test_p0_ux_approve_words_superseded_notice_executing_lease_and_history_hook(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    from wxclaw.approvals import (
+        APPROVE_WORDS,
+        EXECUTING_TIMEOUT_SEC,
+        ApprovalError,
+        ApprovalManager,
+    )
+    from wxclaw.bots import BotProfile
+
+    # 1. Short natural Chinese approve words
+    for word in ("好", "行", "嗯", "可", "确定", "确认", "ok"):
+        assert word in APPROVE_WORDS
+    assert EXECUTING_TIMEOUT_SEC == 180.0
+
+    clock = [1_700_000_000.0]
+    mgr = ApprovalManager(
+        audit_path=tmp_path / "audit.jsonl",
+        trash_root=tmp_path / "trash",
+        time_fn=lambda: clock[0],
+    )
+    bot_prof = BotProfile(slug="assistant", display="Assistant", orca_target="bot:assistant")
+
+    # Verify short approve word ("嗯") approves a pending card
+    rec1 = mgr.prepare_proposal(
+        kind="argv",
+        raw_spec={"argv": ["echo", "1"], "cwd": str(tmp_path), "idempotent": False},
+        bot_profile=bot_prof,
+    )
+    mgr.commit_proposal(rec1, server_message_id="srv_w1")
+    out_ok = mgr.evaluate_raw_inbound(
+        msg={},
+        item_list=[
+            {
+                "type": MessageItemType.TEXT,
+                "text_item": {"text": "嗯！"},
+                "ref_msg": {"message_item": {"msg_id": "srv_w1"}},
+            }
+        ],
+        msg_id="m_en",
+    )
+    assert out_ok.approval_event is not None
+    assert out_ok.approval_event["status"] == "approved"
+
+    # 2. `executing` 180s lease timeout: stuck `exec` transitions cleanly to `failed` after >180s
+    consumed = mgr.consume(rec1.approval_id)
+    assert consumed["approval_id"] == rec1.approval_id
+    assert mgr.get_status(rec1.approval_id)["status"] == "executing"
+
+    clock[0] += 180.0  # exactly 180.0s -> still within lease
+    assert mgr.get_status(rec1.approval_id)["status"] == "executing"
+
+    clock[0] += 0.5  # 180.5s (> 180s) -> expires cleanly to `failed`
+    st_expired = mgr.get_status(rec1.approval_id)
+    assert st_expired["status"] == "failed"
+    assert st_expired["last_error"] == "executing lease timed out"
+    with pytest.raises(ApprovalError):
+        mgr.consume(rec1.approval_id)
+
+    # 3. `2e` (`superseded`) branch returns & sends clear owner notice when quoting with modified text
+    sent_texts: list[str] = []
+    updates_q: list[dict[str, Any]] = []
+
+    def transport_fn(method: str, url: str, *, body: bytes | None = None, **_kw: Any) -> HttpResponse:
+        if url.endswith("/ilink/bot/getupdates"):
+            payload = updates_q.pop(0) if updates_q else {"ret": 0, "msgs": []}
+            return HttpResponse(200, {}, json.dumps(payload).encode("utf-8"))
+        if url.endswith("/ilink/bot/sendmessage"):
+            req = json.loads((body or b"{}").decode("utf-8"))
+            txt = req["msg"]["item_list"][0]["text_item"]["text"]
+            sent_texts.append(txt)
+            return HttpResponse(200, {}, b'{"ret":0,"message_id":"srv_mod_card"}')
+        return HttpResponse(200, {}, b'{"ret":0}')
+
+    sstore = StateStore(tmp_path / "state" / "state.db")
+    sstore.upsert_inbound(
+        msg_id="m_seed_mod",
+        sender_id="owner@im.wechat",
+        context_token="ctx_mod",
+        timestamp="2026-12-05T01:00:00+08:00",
+        text="seed",
+        media_paths=[],
+    )
+    wh_events: list[dict[str, Any]] = []
+    daemon = BridgeDaemon(
+        client=ILinkClient(bot_token="tok_m", transport=_FnTransport(transport_fn)),
+        state_store=sstore,
+        webhook_url="https://hooks.orca.dev/hooks/mod",
+        webhook_transport=_FnTransport(
+            lambda _m, _u, body=None, **_k: (
+                wh_events.append(json.loads((body or b"{}").decode("utf-8")))  # type: ignore[func-returns-value]
+                or HttpResponse(200, {}, b'{"ok":true}')
+            )
+        ),
+        owner_user_id="owner@im.wechat",
+        logger=build_bridge_logger(secrets=("tok_m",), stream=io.StringIO()),
+    )
+    prop = daemon.approval_manager.prepare_proposal(
+        kind="argv",
+        raw_spec={"argv": ["echo", "old"], "cwd": str(tmp_path)},
+        bot_profile=bot_prof,
+    )
+    daemon.approval_manager.commit_proposal(prop, server_message_id="srv_mod_card")
+
+    updates_queue_item = {
+        "ret": 0,
+        "get_updates_buf": "c_mod_1",
+        "msgs": [
+            {
+                "message_id": "m_mod_reply",
+                "from_user_id": "owner@im.wechat",
+                "context_token": "ctx_mod",
+                "item_list": [
+                    {
+                        "type": MessageItemType.TEXT,
+                        "text_item": {"text": "确认，但把参数改成 --dry-run"},
+                        "ref_msg": {"message_item": {"msg_id": "srv_mod_card"}},
+                    }
+                ],
+            }
+        ],
+    }
+    updates_q.append(updates_queue_item)
+    daemon.poll_once()
+
+    assert daemon.approval_manager.get_status(prop.approval_id)["status"] == "superseded"
+    assert wh_events[-1]["approval_event"]["status"] == "modified_needs_repropose"
+    assert any(f"【审批单 {prop.approval_id} 已作废】" in t for t in sent_texts)
+
+    # 4. `wxclaw history` is allowed by standalone `guard.py` under WXCLAW_GATE_ENFORCE=1
+    hist_allow = json.loads(
+        run_guard_hook_io(
+            json.dumps(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "wxclaw history --chat ses_1 --limit 5"},
+                    }
+                }
+            ),
+            env={"WXCLAW_GATE_ENFORCE": "1"},
+            cwd=str(tmp_path),
+            home=tmp_path,
+        )
+    )
+    assert hist_allow == {"decision": "allow"}

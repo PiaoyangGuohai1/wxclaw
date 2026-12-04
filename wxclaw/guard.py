@@ -1893,7 +1893,7 @@ def _check_wxclaw_segment(rest: list[str]) -> str | None:
             "【微信敏感操作硬门禁】`wxclaw exec` 仅允许传入单一审批单号（如 `wxclaw exec APR-7F3A`），禁止附加任何额外参数。"
         )
 
-    if sub in {"reply", "send", "status", "inbox", "doctor"}:
+    if sub in {"reply", "send", "status", "inbox", "history", "doctor"}:
         return None
 
     if sub == "bot":

@@ -790,12 +790,12 @@ def cmd_daemon(
 
             auth_tok = (
                 store.load_optional_webhook_auth_token()
-                if inbound_backend == "webhook"
+                if inbound_backend == "webhook" and cfg.inbound.webhook_auth_header
                 else None
             )
             hmac_sec = (
                 store.load_optional_webhook_hmac_secret()
-                if inbound_backend == "webhook"
+                if inbound_backend == "webhook" and cfg.inbound.webhook_hmac
                 else None
             )
             secrets = tuple(
@@ -1243,6 +1243,47 @@ def cmd_inbox(
             f"[{row['timestamp']}] msg_id={row['msg_id']} status={row['status']} "
             f"from={row['sender_id']} text={row['text_preview']!r}{att}\n"
         )
+    return 0
+
+
+def cmd_history(
+    args: argparse.Namespace,
+    *,
+    state_store: StateStore | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = _load_cli_config(args)
+    except ConfigError as exc:
+        err.write(f"history error: {exc}\n")
+        return 1
+
+    s_store = _resolve_state_store(args, cfg, state_store)
+    chat_filter = str(getattr(args, "chat", "") or "").strip() or None
+    rows = s_store.query_chat_history(chat_id=chat_filter, limit=args.limit)
+    if args.json:
+        out.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if not rows:
+        out.write("No chat history found.\n")
+        return 0
+    for row in rows:
+        chat_tag = f" chat={row['chat_id']}" if row.get("chat_id") else ""
+        att = f" attachments={row['media_paths']}" if row.get("media_paths") else ""
+        if row["direction"] == "inbound":
+            out.write(
+                f"[{row['timestamp']}] IN  msg_id={row['msg_id']}{chat_tag}: {row['text']}{att}\n"
+            )
+        else:
+            bot = row.get("from_bot") or "wxclaw"
+            title_tag = f" title={row['task_title']!r}" if row.get("task_title") else ""
+            reply_tag = (
+                f" reply_to={row['in_reply_to_msg_id']}" if row.get("in_reply_to_msg_id") else ""
+            )
+            out.write(
+                f"[{row['timestamp']}] OUT bot={bot}{chat_tag}{title_tag}{reply_tag}: {row['text']}{att}\n"
+            )
     return 0
 
 
@@ -2699,6 +2740,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inbox.add_argument("--json", action="store_true", help="Emit JSON array.")
 
+    p_hist = sub.add_parser(
+        "history",
+        help="Query chronological inbound + outbound WeChat messages from SQLite store.",
+    )
+    p_hist.add_argument(
+        "--chat",
+        "--chat-id",
+        dest="chat",
+        default="",
+        help="Optional Orca chat/session ID filter (shows recent messages across chats if omitted).",
+    )
+    p_hist.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Max chronological messages to display (default: 20).",
+    )
+    p_hist.add_argument("--json", action="store_true", help="Emit JSON array.")
+
     p_sess = sub.add_parser(
         "session",
         help="Inspect or reset multi-turn CLI sessions stored in SQLite WAL agent_sessions.",
@@ -2929,6 +2989,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.cmd == "inbox":
         return cmd_inbox(args)
+    if args.cmd == "history":
+        return cmd_history(args)
     if args.cmd == "session":
         return cmd_session(args)
     if args.cmd == "dlq":

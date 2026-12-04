@@ -69,7 +69,7 @@ def test_sqlite_wal_pragmas_indexed_tables_and_incremental_ops(tmp_path: Path) -
     store.set_delivery_status(["m_wal_1"], status="delivered")
     snap_done = store.load()
     assert StateStore.is_processed(snap_done, "m_wal_1") is True
-    assert "text" not in snap_done.messages["m_wal_1"]
+    assert snap_done.messages["m_wal_1"]["text"] == "Pending inbound body"
     assert snap_done.find_inbound_by_id(["svr_wal_1"]) is not None
 
     store.append_outbound(
@@ -405,9 +405,64 @@ def test_service_restart_and_start_poll_until_outbox_socket_ready(tmp_path: Path
         )
 
     # Also test real AF_UNIX OutboxServer readiness with wait_for_outbox_socket
+    from wxclaw.service import DEFAULT_SOCKET_WAIT_TIMEOUT_SEC
+
+    assert DEFAULT_SOCKET_WAIT_TIMEOUT_SEC == 30.0
     real_sock = tmp_path / "live.sock"
     with OutboxServer(socket_path=real_sock, handler=lambda _r: {"ok": True, "result": {}}):
         assert wait_for_outbox_socket(real_sock, timeout_sec=1.0) is True
+
+
+def test_daemon_startup_skips_optional_webhook_gopass_slots_when_disabled(
+    tmp_path: Path,
+) -> None:
+    from wxclaw.cli import cmd_daemon
+    from wxclaw.protocol import HttpResponse, ILinkClient
+
+    cfg_path = tmp_path / "config.toml"
+    state_dir = tmp_path / "state"
+    cfg_path.write_text(
+        f'state_dir = "{state_dir}"\n[inbound]\nbackend = "webhook"\nwebhook_auth_header = ""\nwebhook_hmac = false\n',
+        encoding="utf-8",
+    )
+
+    class _StrictStore:
+        backend_name = "gopass"
+
+        def load_all_daemon_secrets(self) -> tuple[Credentials, str, str | None]:
+            return self.load_credentials(), self.load_webhook_url(), None
+
+        def load_credentials(self) -> Credentials:
+            return Credentials(bot_token="tok_fast", ilink_bot_id="b1", user_id="owner@im.wechat")
+
+        def load_webhook_url(self, target: str = "default") -> str:
+            return "https://hooks.orca.dev/hooks/fast"
+
+        def load_optional_webhook_url(self, target: str) -> str | None:
+            return None
+
+        def load_optional_webhook_auth_token(self) -> str | None:
+            raise AssertionError("optional webhook auth token slot must NOT be queried when disabled")
+
+        def load_optional_webhook_hmac_secret(self) -> str | None:
+            raise AssertionError("optional webhook hmac secret slot must NOT be queried when disabled")
+
+    parser = build_parser()
+    rc = cmd_daemon(
+        parser.parse_args(["--config", str(cfg_path), "daemon", "--once", "--poll-timeout", "0.1"]),
+        secret_store=_StrictStore(),  # type: ignore[arg-type]
+        state_store=StateStore(state_dir / "state.db"),
+        client_factory=lambda creds: ILinkClient(
+            bot_token=creds.bot_token,
+            transport=type(
+                "_T",
+                (),
+                {"request": lambda self, *a, **k: HttpResponse(200, {}, b'{"ret":0,"msgs":[]}')},
+            )(),
+        ),
+        err=io.StringIO(),
+    )
+    assert rc == 0
 
 
 def test_doctor_and_clean_uninstall_preserve_user_soul_and_support_purge(

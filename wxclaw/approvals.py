@@ -28,6 +28,7 @@ DEFAULT_TRASH_ROOT = DEFAULT_STATE_DIR / "trash"
 
 DEFAULT_PENDING_TTL_SEC = 7200.0
 DEFAULT_GRANT_WINDOW_SEC = 600.0
+EXECUTING_TIMEOUT_SEC = 180.0
 MAX_APPROVAL_CARD_CHARS = 1600
 DEFAULT_LARGE_FILE_THRESHOLD_MB = 500.0
 DEFAULT_TRASH_RETENTION_DAYS = 7
@@ -39,7 +40,25 @@ APPROVAL_ID_RE = re.compile(r"^APR-[0-9A-F]{4,8}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 APPROVE_WORDS = frozenset(
-    {"确认", "同意", "批准", "执行", "可以", "好的", "ok", "yes", "approve", "confirm", "发吧", "删吧"}
+    {
+        "确认",
+        "同意",
+        "批准",
+        "执行",
+        "可以",
+        "好的",
+        "好",
+        "行",
+        "嗯",
+        "可",
+        "确定",
+        "ok",
+        "yes",
+        "approve",
+        "confirm",
+        "发吧",
+        "删吧",
+    }
 )
 REJECT_WORDS = frozenset(
     {"取消", "不用", "不用了", "拒绝", "算了", "不发了", "不删了", "no", "cancel", "reject"}
@@ -226,6 +245,7 @@ class ApprovalRecord:
     grant_expires_at: float | None = None
     approved_by_msg_id: str = ""
     attempts: int = 0
+    executing_started_at: float | None = None
     last_error: str = ""
     last_summary: str = ""
 
@@ -616,6 +636,7 @@ class ApprovalManager:
         orca_resolver: Callable[[], str | None] = resolve_orca_binary,
         time_fn: Callable[[], float] = time.time,
         grant_window_sec: float = DEFAULT_GRANT_WINDOW_SEC,
+        executing_timeout_sec: float = EXECUTING_TIMEOUT_SEC,
     ) -> None:
         self.audit_path = Path(audit_path).expanduser()
         self.trash_root = Path(trash_root).expanduser()
@@ -628,6 +649,7 @@ class ApprovalManager:
         self.orca_resolver = orca_resolver
         self._time_fn = time_fn
         self.grant_window_sec = max(1.0, float(grant_window_sec))
+        self.executing_timeout_sec = max(1.0, float(executing_timeout_sec))
         self._lock = threading.RLock()
         self._records: dict[str, ApprovalRecord] = {}
         self._by_server_msg_id: dict[str, str] = {}
@@ -675,6 +697,25 @@ class ApprovalManager:
                     status="expired",
                     phase="grant_window",
                 )
+            elif rec.status == "executing":
+                started = (
+                    rec.executing_started_at
+                    if rec.executing_started_at is not None
+                    else (rec.approved_at if rec.approved_at is not None else rec.created_at)
+                )
+                if now - started > self.executing_timeout_sec:
+                    rec.status = "failed"
+                    rec.last_error = "executing lease timed out"
+                    rec.executing_started_at = None
+                    self._audit(
+                        "expire",
+                        approval_id=rec.approval_id,
+                        kind=rec.kind,
+                        from_bot=rec.from_bot,
+                        status="failed",
+                        phase="executing_lease",
+                        error="executing lease timed out",
+                    )
 
     def _prune_bounded_memory_locked(self) -> None:
         if len(self._records) <= MAX_IN_MEMORY_RECORDS:
@@ -1257,7 +1298,9 @@ class ApprovalManager:
                     "status": "modified_needs_repropose",
                     "kind": rec.kind,
                 },
-                owner_notice="",
+                owner_notice=(
+                    f"【审批单 {rec.approval_id} 已作废】收到补充意见，已通知后台按新要求重新提案。"
+                ),
             )
 
     def _verify_before_consume(self, rec: ApprovalRecord) -> None:
@@ -1428,6 +1471,7 @@ class ApprovalManager:
 
             rec.attempts += 1
             rec.status = "executing"
+            rec.executing_started_at = now
             self._audit(
                 "consume",
                 approval_id=rec.approval_id,
@@ -1472,6 +1516,7 @@ class ApprovalManager:
             clean_error = _truncate_line(error, 200)
             rec.last_summary = clean_summary
             rec.last_error = clean_error
+            rec.executing_started_at = None
 
             if exec_ok:
                 rec.status = "consumed"
