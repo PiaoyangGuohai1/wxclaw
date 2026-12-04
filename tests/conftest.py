@@ -21,6 +21,8 @@ def _isolate_wxclaw_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("WXCLAW_ENV_FILE", str(cfg_dir / "secrets.env"))
 
     for var in (
+        "WXCLAW_CONFIG_DIR",
+        "WXCLAW_BOTS_FILE",
         "WXCLAW_SECRET_BACKEND",
         "WXCLAW_GOPASS_PREFIX",
         "WXCLAW_KEYCHAIN_SERVICE",

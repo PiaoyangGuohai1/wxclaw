@@ -368,11 +368,11 @@ def test_create_secret_store_auto_detection_order(tmp_path: Path) -> None:
 def test_bots_json_replace_defaults_and_wxclaw_init_lifecycle(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config" / "config.toml"
     state_dir = tmp_path / "state"
-    bots_path = state_dir / "bots.json"
+    bots_path = cfg_path.parent / "bots.json"
 
     parser = build_parser()
 
-    # 1. `wxclaw init` creates starter config.toml & bots.json with 0600 permissions
+    # 1. `wxclaw init` creates starter config.toml & bots.json in unified config dir with 0600 permissions
     out1 = io.StringIO()
     rc1 = cmd_init(
         parser.parse_args(
@@ -389,6 +389,15 @@ def test_bots_json_replace_defaults_and_wxclaw_init_lifecycle(tmp_path: Path) ->
     assert "wxclaw login" in out1.getvalue()
     assert "wxclaw set-webhook" in out1.getvalue()
     assert "wxclaw service install" in out1.getvalue()
+
+    # 1b. Legacy fallback: if config/bots.json is absent and <state_dir>/bots.json exists, resolve_bots_path falls back cleanly
+    legacy_home = tmp_path / "legacy_home"
+    legacy_state_bots = legacy_home / ".local" / "share" / "wxclaw" / "bots.json"
+    legacy_state_bots.parent.mkdir(parents=True)
+    legacy_state_bots.write_text(bots_path.read_text(encoding="utf-8"), encoding="utf-8")
+    legacy_cfg = load_config(environ={}, home=legacy_home)
+    assert legacy_cfg.bots_path == legacy_home / ".config" / "wxclaw" / "bots.json"
+    assert legacy_cfg.resolve_bots_path() == legacy_state_bots
 
     # 2. Re-running `wxclaw init` without --force skips existing files without clobbering
     custom_marker = "# user customized line\n" + cfg_path.read_text(encoding="utf-8")

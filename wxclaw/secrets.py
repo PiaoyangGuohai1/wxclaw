@@ -307,6 +307,8 @@ class SecretStore(Protocol):
 
     def load_all_daemon_secrets(self) -> tuple[Credentials, str, str | None]: ...
 
+    def delete_all_secrets(self) -> list[str]: ...
+
 
 class _BaseSecretStore:
     """Shared validation and readiness helpers across secret store backends."""
@@ -390,6 +392,9 @@ class _BaseSecretStore:
         webhook_url = self.load_webhook_url(target="default")
         work_webhook_url = self.load_optional_work_webhook_url()
         return creds, webhook_url, work_webhook_url
+
+    def delete_all_secrets(self) -> list[str]:
+        return []
 
 
 def _validate_safe_identifier(value: str, *, label: str) -> str:
@@ -513,6 +518,23 @@ class KeychainStore(_BaseSecretStore):
                 f"macOS Keychain write failed for {locator}: {err_summary or f'exit {proc.returncode}'}"
             )
         return locator
+
+    def delete_all_secrets(self) -> list[str]:
+        removed: list[str] = []
+        for slot in (ACCOUNT_CREDENTIALS, ACCOUNT_WEBHOOK, ACCOUNT_WORK_WEBHOOK):
+            try:
+                proc = self._runner(
+                    [self.security_bin, "delete-generic-password", "-s", self.service, "-a", slot],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    removed.append(self._locator(slot))
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
+        return removed
 
 
 class GopassStore(_BaseSecretStore):
@@ -735,6 +757,13 @@ class EnvSecretStore(_BaseSecretStore):
                 ) from exc
 
         return f"{self.env_file}:{env_key}"
+
+    def delete_all_secrets(self) -> list[str]:
+        with _ENVFILE_LOCK:
+            if self.env_file.exists():
+                self.env_file.unlink(missing_ok=True)
+                return [str(self.env_file)]
+        return []
 
 
 def _has_explicit_secret_env(env: Mapping[str, str]) -> bool:

@@ -17,7 +17,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from wxclaw.bots import apply_auto_header, resolve_bot, sanitize_task_title
+from wxclaw.approvals import (
+    DEFAULT_PENDING_TTL_SEC,
+    ApprovalError,
+    ApprovalManager,
+    _epoch_to_local_iso,
+)
+from wxclaw.bots import apply_auto_header, load_bot_registry, resolve_bot, sanitize_task_title
 from wxclaw.config import (
     DEFAULT_MAX_UPLOAD_MB,
     DEFAULT_UNSUPPORTED_MSG_NOTICE,
@@ -659,6 +665,7 @@ class _PreparedMsg:
     ref_text: str = ""
     ref_ids: list[str] = field(default_factory=list)
     has_ref_signal: bool = False
+    approval_event: dict[str, Any] | None = None
     arrived_mono: float = field(default_factory=time.monotonic)
 
 
@@ -702,11 +709,30 @@ def select_initial_coalesce_window(
     max_win = max(0.0, float(coalesce_window_sec))
     if max_win <= 0.0 or not group:
         return 0.0
+    if any(m.approval_event is not None for m in group):
+        return 0.0
     if len(group) >= 2:
         return max_win
     if is_short_coalesce_eligible(group[0]):
         return min(max_win, max(0.0, float(short_window_sec)))
     return max_win
+
+
+def _partition_dispatch_groups(msgs: Sequence[_PreparedMsg]) -> list[list[_PreparedMsg]]:
+    """Ensure any message carrying an `approval_event` dispatches immediately as an unmerged singleton."""
+    groups: list[list[_PreparedMsg]] = []
+    cur: list[_PreparedMsg] = []
+    for m in msgs:
+        if m.approval_event is not None:
+            if cur:
+                groups.append(cur)
+                cur = []
+            groups.append([m])
+        else:
+            cur.append(m)
+    if cur:
+        groups.append(cur)
+    return groups
 
 
 class BridgeDaemon:
@@ -737,6 +763,7 @@ class BridgeDaemon:
         allowed_upload_roots: Sequence[Path] | None = None,
         denied_upload_roots: Sequence[Path] | None = None,
         max_upload_mb: float | None = None,
+        approval_manager: ApprovalManager | None = None,
         sleep_fn: SleepFn = time.sleep,
         mono_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -774,6 +801,11 @@ class BridgeDaemon:
         self.allowed_upload_roots = allowed_upload_roots
         self.denied_upload_roots = denied_upload_roots
         self.max_upload_mb = max_upload_mb
+        self.approval_manager = approval_manager or ApprovalManager(
+            audit_path=self.state_store.state_path.parent / "audit.jsonl",
+            trash_root=self.state_store.state_path.parent / "trash",
+            protected_state_dir=self.state_store.state_path.parent,
+        )
         self.sleep_fn = sleep_fn
         self._mono_fn = mono_fn
         self._creds_lock = threading.RLock()
@@ -827,7 +859,25 @@ class BridgeDaemon:
         candidate = self.state_store.state_path.parent / "bots.json"
         if candidate.is_file():
             return candidate
+        try:
+            resolved = load_config().resolve_bots_path()
+            if resolved.is_file():
+                return resolved
+        except Exception:
+            pass
         return None
+
+    def _default_front_bot_slug(self) -> str:
+        try:
+            reg = load_bot_registry(self._effective_bots_config_path())
+            for slug, prof in reg.items():
+                if getattr(prof, "role", "") == "front" or not prof.auto_header:
+                    return slug
+            if reg:
+                return next(iter(reg.keys()))
+        except Exception:
+            pass
+        return "front"
 
     def reload_secrets_if_available(self) -> bool:
         """Reload credentials & webhooks from the configured secret store; atomically updates clients."""
@@ -973,6 +1023,15 @@ class BridgeDaemon:
                     "last_error": self._last_error,
                 },
             }
+
+        if op in {
+            "approve_propose",
+            "approve_status",
+            "approve_cancel",
+            "approve_consume",
+            "approve_receipt",
+        }:
+            return self._handle_approval_outbox_request(op, req)
 
         if op not in {"reply", "send"}:
             return {
@@ -1129,18 +1188,16 @@ class BridgeDaemon:
                 )
             except PartialOutboundDeliveryError as partial_exc:
                 outbox_send_ms = (time.monotonic() - t0) * 1000.0
-                with self.state_store.transaction() as fresh_state:
-                    StateStore.record_outbound(
-                        fresh_state,
-                        in_reply_to_msg_id=msg_id if op == "reply" else "",
-                        client_ids=partial_exc.client_ids,
-                        server_message_ids=partial_exc.server_message_ids,
-                        from_bot=normalized_bot_slug or raw_from_bot,
-                        chat_id=chat_id,
-                        task_title=clean_task_title,
-                        text=partial_exc.delivered_text or text,
-                        file_names=partial_exc.delivered_file_names,
-                    )
+                self.state_store.append_outbound(
+                    in_reply_to_msg_id=msg_id if op == "reply" else "",
+                    client_ids=partial_exc.client_ids,
+                    server_message_ids=partial_exc.server_message_ids,
+                    from_bot=normalized_bot_slug or raw_from_bot,
+                    chat_id=chat_id,
+                    task_title=clean_task_title,
+                    text=partial_exc.delivered_text or text,
+                    file_names=partial_exc.delivered_file_names,
+                )
                 redacted = redact_text(str(partial_exc), secrets)
                 self.logger.warning(
                     "Outbox %s partial failure: outbox_send_ms=%.1f sent_chunks=%d sent_files=%d err=%s",
@@ -1177,18 +1234,16 @@ class BridgeDaemon:
                 return resp
 
             outbox_send_ms = (time.monotonic() - t0) * 1000.0
-            with self.state_store.transaction() as fresh_state:
-                StateStore.record_outbound(
-                    fresh_state,
-                    in_reply_to_msg_id=msg_id if op == "reply" else "",
-                    client_ids=summary.get("client_ids") or [],
-                    server_message_ids=summary.get("server_message_ids") or [],
-                    from_bot=normalized_bot_slug or raw_from_bot,
-                    chat_id=chat_id,
-                    task_title=clean_task_title,
-                    text=text,
-                    file_names=[p.name for p in file_paths],
-                )
+            self.state_store.append_outbound(
+                in_reply_to_msg_id=msg_id if op == "reply" else "",
+                client_ids=summary.get("client_ids") or [],
+                server_message_ids=summary.get("server_message_ids") or [],
+                from_bot=normalized_bot_slug or raw_from_bot,
+                chat_id=chat_id,
+                task_title=clean_task_title,
+                text=text,
+                file_names=[p.name for p in file_paths],
+            )
 
             self.logger.info(
                 "Outbox %s ok: outbox_send_ms=%.1f text_chunks=%d files=%d server_ids=%s send_resp_keys=%s",
@@ -1200,6 +1255,315 @@ class BridgeDaemon:
                 summary.get("send_response_keys", []),
             )
             resp = {"ok": True, "result": summary}
+            self._store_cached_outbox_response(request_id, resp)
+            return resp
+
+    def _send_owner_receipt_sync(
+        self,
+        text: str,
+        *,
+        context_token: str = "",
+        from_bot: str = "",
+        chat_id: str = "",
+        task_title: str = "",
+    ) -> None:
+        """Best-effort synchronous owner WeChat notice/receipt (serialized under `_send_lock`)."""
+        if not (text or "").strip():
+            return
+        with self._creds_lock:
+            owner_id = self.owner_user_id
+            secrets = self._secrets
+            outbox_client = (
+                _clone_dedicated_client(self.outbox_client)
+                if type(self.outbox_client) is ILinkClient
+                else self.outbox_client
+            )
+        with self._send_lock:
+            try:
+                state = self.state_store.load()
+                eff_ctx = context_token.strip() or StateStore.latest_context_token(state, owner_id)
+                cid = generate_client_id()
+                res = outbox_client.send_text(
+                    to_user_id=owner_id,
+                    text=text,
+                    context_token=eff_ctx or None,
+                    client_id=cid,
+                )
+                srv_ids = [
+                    str(s).strip()
+                    for s in (res.get("server_message_ids") or [])
+                    if str(s).strip() and str(s).strip() != "0" and str(s).strip() != cid
+                ]
+                primary = str(res.get("server_message_id") or "").strip()
+                if primary and primary != "0" and primary != cid and primary not in srv_ids:
+                    srv_ids.insert(0, primary)
+                self.state_store.append_outbound(
+                    client_ids=[cid],
+                    server_message_ids=srv_ids,
+                    from_bot=from_bot or self._default_front_bot_slug(),
+                    chat_id=chat_id,
+                    task_title=task_title,
+                    text=text,
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Best-effort owner receipt failed: %s",
+                    redact_text(str(exc), secrets),
+                )
+
+    def _handle_approval_outbox_request(self, op: str, req: dict[str, Any]) -> dict[str, Any]:
+        """Handle `approve_propose`, `approve_status`, `approve_cancel`, `approve_consume`, and `approve_receipt`."""
+        with self._creds_lock:
+            owner_user_id = self.owner_user_id
+            secrets = self._secrets
+            outbox_client = (
+                ILinkClient(
+                    base_url=self.outbox_client.base_url,
+                    cdn_base_url=self.outbox_client.cdn_base_url,
+                    bot_token=self.outbox_client.bot_token,
+                    transport=self.outbox_client.transport,
+                )
+                if type(self.outbox_client) is ILinkClient
+                else self.outbox_client
+            )
+
+        if op == "approve_status":
+            raw_aid = str(req.get("approval_id") or "")
+            try:
+                res = self.approval_manager.get_status(raw_aid)
+                return {"ok": True, "result": res}
+            except ApprovalError as exc:
+                return {
+                    "ok": False,
+                    "error_kind": exc.error_kind,
+                    "error": redact_text(str(exc), secrets),
+                }
+
+        if op == "approve_cancel":
+            raw_aid = str(req.get("approval_id") or "")
+            cancel_all = bool(req.get("cancel_all", False))
+            try:
+                res = self.approval_manager.cancel(raw_aid, cancel_all=cancel_all)
+                return {"ok": True, "result": res}
+            except ApprovalError as exc:
+                return {
+                    "ok": False,
+                    "error_kind": exc.error_kind,
+                    "error": redact_text(str(exc), secrets),
+                }
+
+        if op == "approve_consume":
+            raw_aid = str(req.get("approval_id") or "")
+            try:
+                consumed = self.approval_manager.consume(raw_aid)
+                return {"ok": True, "result": consumed}
+            except ApprovalError as exc:
+                return {
+                    "ok": False,
+                    "error_kind": exc.error_kind,
+                    "error": redact_text(str(exc), secrets),
+                }
+
+        if op == "approve_receipt":
+            raw_aid = str(req.get("approval_id") or "")
+            exec_ok = bool(req.get("exec_ok", False))
+            try:
+                exit_code = int(req.get("exit_code") or 0)
+            except (TypeError, ValueError):
+                exit_code = 1
+            summary = str(req.get("summary") or "")
+            err_msg = str(req.get("error") or "")
+            try:
+                status_dict, receipt_text = self.approval_manager.record_receipt(
+                    approval_id=raw_aid,
+                    exec_ok=exec_ok,
+                    exit_code=exit_code,
+                    summary=summary,
+                    error=err_msg,
+                )
+            except ApprovalError as exc:
+                return {
+                    "ok": False,
+                    "error_kind": exc.error_kind,
+                    "error": redact_text(str(exc), secrets),
+                }
+
+            self._send_owner_receipt_sync(
+                receipt_text,
+                from_bot=str(status_dict.get("from_bot") or self._default_front_bot_slug()),
+                chat_id=str(status_dict.get("chat_id") or ""),
+                task_title=f"回执{status_dict.get('approval_id', '')}",
+            )
+            return {"ok": True, "result": status_dict}
+
+        request_id = str(req.get("request_id") or "").strip()
+        if request_id:
+            cached = self._get_cached_outbox_response(request_id)
+            if cached is not None:
+                return cached
+
+        raw_from_bot = str(req.get("from_bot") or "").strip()
+        try:
+            bot_profile = resolve_bot(
+                raw_from_bot,
+                config_path=self._effective_bots_config_path(),
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error_kind": "validation",
+                "error": str(exc),
+            }
+
+        kind = str(req.get("kind") or "").strip()
+        raw_spec = req.get("spec")
+        if not isinstance(raw_spec, dict):
+            return {
+                "ok": False,
+                "error_kind": "validation",
+                "error": "approve_propose 'spec' must be an object",
+            }
+        chat_id = str(req.get("chat_id") or "").strip()
+        task_title = str(req.get("task_title") or "")
+        reply_to_msg_id = str(req.get("reply_to_msg_id") or "").strip()
+        try:
+            ttl_sec = float(
+                req.get("ttl_sec") if req.get("ttl_sec") is not None else DEFAULT_PENDING_TTL_SEC
+            )
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error_kind": "validation",
+                "error": "approve_propose 'ttl_sec' must be a number",
+            }
+
+        try:
+            proposal = self.approval_manager.prepare_proposal(
+                kind=kind,
+                raw_spec=raw_spec,
+                bot_profile=bot_profile,
+                chat_id=chat_id,
+                task_title=task_title,
+                ttl_sec=ttl_sec,
+            )
+        except ApprovalError as exc:
+            return {
+                "ok": False,
+                "error_kind": exc.error_kind,
+                "error": redact_text(str(exc), secrets),
+            }
+
+        with self._send_lock:
+            if request_id:
+                cached = self._get_cached_outbox_response(request_id)
+                if cached is not None:
+                    return cached
+
+            state = self.state_store.load()
+            try:
+                if reply_to_msg_id:
+                    to_user_id, context_token = StateStore.resolve_reply_target(
+                        state, reply_to_msg_id
+                    )
+                    if to_user_id != owner_user_id:
+                        raise LookupError(
+                            f"Reply target '{to_user_id}' does not match bound owner_user_id"
+                        )
+                else:
+                    to_user_id, context_token = StateStore.resolve_send_target(
+                        state,
+                        sender_id=owner_user_id,
+                        fallback_user_id=owner_user_id,
+                    )
+            except LookupError as exc:
+                resp = {
+                    "ok": False,
+                    "error_kind": "routing",
+                    "error": redact_text(str(exc), secrets),
+                }
+                self._store_cached_outbox_response(request_id, resp)
+                return resp
+
+            latest_ctx = StateStore.latest_context_token(state, owner_user_id)
+            active_ctx = (context_token or "").strip() or None
+            fallback_ctx = (latest_ctx or "").strip() or None
+            fixed_cid = generate_client_id()
+
+            try:
+                try:
+                    send_res = outbox_client.send_text(
+                        to_user_id=owner_user_id,
+                        text=proposal.card_text,
+                        context_token=active_ctx,
+                        client_id=fixed_cid,
+                    )
+                except SessionExpiredError:
+                    raise
+                except ILinkApiError:
+                    if fallback_ctx and fallback_ctx != active_ctx:
+                        send_res = outbox_client.send_text(
+                            to_user_id=owner_user_id,
+                            text=proposal.card_text,
+                            context_token=fallback_ctx,
+                            client_id=fixed_cid,
+                        )
+                    else:
+                        raise
+            except Exception as exc:
+                redacted = redact_text(str(exc), secrets)
+                resp = {
+                    "ok": False,
+                    "error_kind": "send",
+                    "error": redacted,
+                }
+                self._store_cached_outbox_response(request_id, resp)
+                return resp
+
+            primary_sid = str(send_res.get("server_message_id") or "").strip()
+            non_client_sids = [
+                str(s).strip()
+                for s in (send_res.get("server_message_ids") or [])
+                if str(s).strip() and str(s).strip() != "0" and str(s).strip() != fixed_cid
+            ]
+            if not primary_sid or primary_sid == "0" or primary_sid == fixed_cid:
+                primary_sid = non_client_sids[0] if non_client_sids else ""
+
+            if not primary_sid:
+                resp = {
+                    "ok": False,
+                    "error_kind": "send",
+                    "error": (
+                        "WeChat sendmessage returned no server_message_id; "
+                        "refusing to register approval card (fail-closed)"
+                    ),
+                }
+                self._store_cached_outbox_response(request_id, resp)
+                return resp
+
+            committed = self.approval_manager.commit_proposal(
+                proposal,
+                server_message_id=primary_sid,
+            )
+            self.state_store.append_outbound(
+                in_reply_to_msg_id=reply_to_msg_id,
+                client_ids=[fixed_cid],
+                server_message_ids=[primary_sid],
+                from_bot=committed.from_bot,
+                chat_id=committed.chat_id,
+                task_title=committed.task_title or f"审批{committed.approval_id}",
+                text=committed.card_text,
+            )
+
+            resp = {
+                "ok": True,
+                "result": {
+                    "approval_id": committed.approval_id,
+                    "server_message_id": committed.server_message_id,
+                    "expires_at": _epoch_to_local_iso(committed.expires_at),
+                    "kind": committed.kind,
+                    "fingerprint": committed.fingerprint,
+                },
+            }
             self._store_cached_outbox_response(request_id, resp)
             return resp
 
@@ -1474,6 +1838,19 @@ class BridgeDaemon:
 
                 raw_items = msg.get("item_list")
                 item_list = raw_items if isinstance(raw_items, list) else []
+
+                # Evaluate raw owner message against in-memory approvals BEFORE state write & coalescing
+                approval_outcome = self.approval_manager.evaluate_raw_inbound(
+                    msg=msg,
+                    item_list=item_list,
+                    msg_id=msg_id,
+                )
+                if approval_outcome.owner_notice:
+                    self._send_owner_receipt_sync(
+                        approval_outcome.owner_notice,
+                        context_token=context_token,
+                    )
+
                 qinfo = _inspect_inbound_quotes(msg, item_list)
                 if qinfo.has_ref_signal or qinfo.unrecognized_items:
                     self.logger.info(
@@ -1516,21 +1893,18 @@ class BridgeDaemon:
 
                 if not text and not media_paths and not attachment_errors:
                     has_items = len(item_list) > 0
-                    with self.state_store.transaction() as st:
-                        StateStore.record_inbound(
-                            st,
-                            msg_id=msg_id,
-                            sender_id=sender_id,
-                            context_token=context_token,
-                            timestamp=ts_iso,
-                            text="",
-                            media_paths=[],
-                            inbox_dir=str(inbox_dir),
-                            status="unsupported" if has_items else "empty",
-                            extra_msg_ids=extra_ids,
-                            has_ref_signal=qinfo.has_ref_signal,
-                        )
-                        snap_after = st
+                    self.state_store.upsert_inbound(
+                        msg_id=msg_id,
+                        sender_id=sender_id,
+                        context_token=context_token,
+                        timestamp=ts_iso,
+                        text="",
+                        media_paths=[],
+                        inbox_dir=str(inbox_dir),
+                        status="unsupported" if has_items else "empty",
+                        extra_msg_ids=extra_ids,
+                        has_ref_signal=qinfo.has_ref_signal,
+                    )
                     seen_ids.add(msg_id)
                     if has_items:
                         self.logger.info(
@@ -1540,28 +1914,26 @@ class BridgeDaemon:
                         self._best_effort_owner_notice(
                             self.unsupported_msg_notice,
                             context_token=context_token,
-                            state=snap_after,
+                            state=self.state_store.load(),
                         )
                     continue
 
-                # Persist pending record + media_paths atomically BEFORE webhook call
-                with self.state_store.transaction() as st:
-                    StateStore.record_inbound(
-                        st,
-                        msg_id=msg_id,
-                        sender_id=sender_id,
-                        context_token=context_token,
-                        timestamp=ts_iso,
-                        text=text,
-                        media_paths=media_paths,
-                        inbox_dir=str(inbox_dir),
-                        attachment_errors=attachment_errors,
-                        status="pending",
-                        extra_msg_ids=extra_ids,
-                        ref_text=effective_ref_text,
-                        ref_ids=qinfo.ref_ids,
-                        has_ref_signal=qinfo.has_ref_signal,
-                    )
+                # Persist pending record + media_paths atomically via SQLite WAL BEFORE webhook call
+                self.state_store.upsert_inbound(
+                    msg_id=msg_id,
+                    sender_id=sender_id,
+                    context_token=context_token,
+                    timestamp=ts_iso,
+                    text=text,
+                    media_paths=media_paths,
+                    inbox_dir=str(inbox_dir),
+                    attachment_errors=attachment_errors,
+                    status="pending",
+                    extra_msg_ids=extra_ids,
+                    ref_text=effective_ref_text,
+                    ref_ids=qinfo.ref_ids,
+                    has_ref_signal=qinfo.has_ref_signal,
+                )
                 seen_ids.add(msg_id)
 
                 prepared_list.append(
@@ -1577,6 +1949,7 @@ class BridgeDaemon:
                         ref_text=effective_ref_text,
                         ref_ids=qinfo.ref_ids,
                         has_ref_signal=qinfo.has_ref_signal,
+                        approval_event=approval_outcome.approval_event,
                     )
                 )
             except Exception as exc:
@@ -1663,6 +2036,8 @@ class BridgeDaemon:
         }
         if len(merged_ids) > 1:
             payload["merged_msg_ids"] = merged_ids
+        if len(group) == 1 and latest.approval_event is not None:
+            payload["approval_event"] = latest.approval_event
 
         with self._creds_lock:
             default_wh = self.webhook_url
@@ -1685,15 +2060,11 @@ class BridgeDaemon:
                 payload=payload,
                 error=redacted_err,
             )
-            with self.state_store.transaction() as st:
-                for m in group:
-                    StateStore.update_delivery_status(
-                        st,
-                        m.msg_id,
-                        status="dead_letter",
-                        dead_letter_path=str(dlq_path),
-                    )
-                err_state = st
+            self.state_store.set_delivery_status(
+                [m.msg_id for m in group],
+                status="dead_letter",
+                dead_letter_path=str(dlq_path),
+            )
             self.logger.error(
                 "Webhook delivery failed; wrote dead-letter msg_id=%s merged=%d "
                 "coalesce_ms=%.1f webhook_post_ms=%.1f path=%s err=%s",
@@ -1707,14 +2078,15 @@ class BridgeDaemon:
             self._best_effort_owner_notice(
                 DEAD_LETTER_OWNER_NOTICE,
                 context_token=latest_ctx,
-                state=err_state,
+                state=self.state_store.load(),
             )
             return False
 
         webhook_post_ms = (time.monotonic() - wh_t0) * 1000.0
-        with self.state_store.transaction() as st:
-            for m in group:
-                StateStore.update_delivery_status(st, m.msg_id, status="delivered")
+        self.state_store.set_delivery_status(
+            [m.msg_id for m in group],
+            status="delivered",
+        )
 
         if len(group) > 1:
             intervals_str = ",".join(
@@ -1781,10 +2153,10 @@ class BridgeDaemon:
         if new_buf:
             cur_buf = new_buf
         poll_ok_iso = now_local_iso()
-        with self.state_store.transaction() as st:
-            st.last_poll_ok_at = poll_ok_iso
-            if new_buf:
-                st.get_updates_buf = new_buf
+        self.state_store.update_poll_cursor(
+            last_poll_ok_at=poll_ok_iso,
+            get_updates_buf=new_buf,
+        )
         self._last_poll_ok_epoch = parse_iso_epoch(poll_ok_iso) or time.time()
         self._last_error = ""
 
@@ -1815,15 +2187,17 @@ class BridgeDaemon:
                 if follow_buf:
                     cur_buf = follow_buf
                 follow_ok_iso = now_local_iso()
-                with self.state_store.transaction() as st:
-                    st.last_poll_ok_at = follow_ok_iso
-                    if follow_buf:
-                        st.get_updates_buf = follow_buf
+                self.state_store.update_poll_cursor(
+                    last_poll_ok_at=follow_ok_iso,
+                    get_updates_buf=follow_buf,
+                )
                 self._last_poll_ok_epoch = parse_iso_epoch(follow_ok_iso) or time.time()
 
                 if not added:
                     break
                 pending_group.extend(added)
+                if any(m.approval_event is not None for m in added):
+                    break
                 # Extend to full coalesce window once a 2nd+ message arrives inside the burst.
                 active_window = window
 
@@ -1831,13 +2205,14 @@ class BridgeDaemon:
 
         dispatched = 0
         if pending_group:
-            if self._dispatch_coalesced_group(
-                pending_group,
-                coalesce_ms=coalesce_ms,
-                initial_window_sec=initial_window,
-                final_window_sec=active_window,
-            ):
-                dispatched = 1
+            for sub_group in _partition_dispatch_groups(pending_group):
+                if self._dispatch_coalesced_group(
+                    sub_group,
+                    coalesce_ms=coalesce_ms,
+                    initial_window_sec=initial_window,
+                    final_window_sec=active_window,
+                ):
+                    dispatched += 1
 
         return dispatched, next_timeout
 

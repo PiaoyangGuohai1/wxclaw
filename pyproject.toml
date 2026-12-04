@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wxclaw"
-version = "0.1.0"
-description = "Thin OpenClaw-free WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge CLI."
+version = "0.2.0"
+description = "Thin OpenClaw-free WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge CLI & plugin."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"
@@ -41,7 +41,7 @@ dev = [
 ]
 
 [project.scripts]
-wxclaw = "wxclaw.cli:main"
+wxclaw = "wxclaw.entrypoint:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["wxclaw"]

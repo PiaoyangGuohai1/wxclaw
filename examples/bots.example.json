@@ -1,23 +1,30 @@
 {
-  "replace_defaults": false,
+  "replace_defaults": true,
+  "mode": "multi",
+  "front_bot": "front",
   "bots": {
     "front": {
       "display": "Front",
       "orca_target": "bot:front-desk",
+      "role": "front",
       "auto_header": false,
       "aliases": ["front-desk", "bot:front-desk"]
     },
     "assistant": {
       "display": "Assistant",
       "orca_target": "bot:assistant",
+      "role": "specialist",
       "auto_header": true,
-      "aliases": ["bot:assistant"]
+      "aliases": ["bot:assistant"],
+      "route": "General research, multi-step tasks, and personal projects"
     },
     "work": {
       "display": "Work",
       "orca_target": "bot:work-assistant",
+      "role": "specialist",
       "auto_header": true,
-      "aliases": ["bot:work-assistant"]
+      "aliases": ["bot:work-assistant"],
+      "route": "Engineering, team coordination, and domain projects"
     }
   }
 }

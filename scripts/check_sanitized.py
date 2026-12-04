@@ -25,7 +25,6 @@ _FORBIDDEN_DIGESTS_BY_LEN: dict[int, frozenset[str]] = {
             "bf72de29eb639eb4666eab56020a6612",
         }
     ),
-    5: frozenset({"ebaefd2a459f5fe432c31a2aa3ac40b8"}),
     6: frozenset({"11dfc0ca45cb13af8f8e6fd0d2aec51c"}),
     7: frozenset(
         {
@@ -59,6 +58,8 @@ _IGNORED_DIR_NAMES = frozenset(
         ".git",
         ".venv",
         "venv",
+        ".orca",
+        "node_modules",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",

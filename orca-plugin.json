@@ -1,0 +1,61 @@
+{
+  "manifestVersion": 2,
+  "id": "wxclaw",
+  "name": "wxclaw",
+  "version": "0.2.0",
+  "description": "WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge status, bot roster, and diagnostics.",
+  "author": {
+    "name": "wxclaw contributors",
+    "url": "https://github.com/PiaoyangGuohai1/wxclaw"
+  },
+  "repository": "https://github.com/PiaoyangGuohai1/wxclaw",
+  "homepage": "https://github.com/PiaoyangGuohai1/wxclaw",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "wxclaw",
+        "title": "WeChat ClawBot",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "wxclaw-status",
+        "text": "wxclaw",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "WeChat ClawBot bridge status — click to refresh",
+        "command": "wxclaw.refreshStatus"
+      }
+    ],
+    "commands": [
+      {
+        "id": "wxclaw.refreshStatus",
+        "title": "wxclaw: Refresh Bridge Status"
+      },
+      {
+        "id": "wxclaw.runDoctor",
+        "title": "wxclaw: Run Bridge Doctor"
+      },
+      {
+        "id": "wxclaw.toggleSidebar",
+        "title": "wxclaw: Toggle Right Sidebar",
+        "action": "sidebar.right.toggle"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

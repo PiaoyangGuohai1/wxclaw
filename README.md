@@ -1,165 +1,241 @@
 # wxclaw
 
-Thin, zero-LLM, zero-shell-execution 1:1 WeChat ClawBot (official Tencent iLink Bot API) ↔ Orca multi-bot bridge CLI.
+**[English](README.md) | [简体中文](README.zh-CN.md)**
 
-`wxclaw` turns personal WeChat into a low-latency mobile front door for your local Orca multi-agent team: text, voice transcripts, images, and documents flow inbound via long-polling (no public IP or tunnel needed), while replies, encrypted attachments, and `Needs you` option cards flow back to your bound WeChat account over a concurrent `0600` Unix Domain Socket.
+Thin, OpenClaw-free 1:1 WeChat ClawBot (official Tencent iLink Bot API) <-> Orca multi-bot bridge CLI & native Orca plugin—with SQLite WAL state storage, two-mode existing-bot onboarding, and an in-memory WYSIWYS hard approval gate.
+
+`wxclaw` connects your personal WeChat account to one or more local Orca bots without opening any public port or running a second LLM brain: inbound text, voice transcripts, images, and documents arrive via HTTPS long-polling, while replies, AES-128-ECB encrypted attachments, `Needs you` option cards, and cryptographic approval cards flow back over a concurrent `0600` Unix Domain Socket (`outbox.sock`).
 
 ---
 
-## Architecture
+## Architecture & Companion Ecosystem
+
+`wxclaw` supports two first-class topologies out of the box—start with a single existing bot in 60 seconds, and scale up to a front router + specialist team whenever needed:
 
 ```mermaid
 flowchart LR
-  WX["Mobile WeChat (ClawBot)"] <-->|"Direct iLink HTTPS (IPv6/IPv4 interleaved, bypasses proxy)"| Bridge["wxclaw daemon (LaunchAgent)"]
+  WX["Mobile WeChat (ClawBot)"] <-->|"Direct iLink HTTPS (IPv6/IPv4, bypasses proxy)"| Bridge["wxclaw daemon (LaunchAgent + SQLite WAL)"]
   Bridge -->|"AES-128-ECB decrypt"| Inbox["inbox_dir/ (UNTRUSTED DATA)"]
-  Bridge -->|"POST Webhook (system proxy -> Orca relay)"| Hook["Orca Webhook Automation (pick 9 fields)"]
-  Hook --> Front["Front-Desk Bot (bot:front-desk / fast model)"]
-  Front -->|"Fast Q&A direct reply (no header)"| Sock["outbox.sock (0600 concurrent RPC)"]
-  Front -->|"Heavy work handoff (--chat new)"| Asst["Assistant Bot (bot:assistant / strong model)"]
-  Front -->|"Optional domain routing"| Work["Work Bot (bot:work-assistant)"]
-  Asst -->|"Reply / Needs you sync (auto 【Bot｜Task】 header)"| Sock
-  Work -->|"Reply / Needs you sync (auto 【Bot｜Task】 header)"| Sock
-  Asst -.->|"Code / long compute only"| Worker["Orca Worker (never calls wxclaw directly)"]
-  Sock -->|"In-memory creds / fail-closed owner lock"| Bridge
+  Bridge -->|"POST Webhook (10 pick fields)"| Hook["Orca Webhook Automation"]
+
+  subgraph Mode1["Mode 1: Single Existing Bot"]
+    Solo["Existing Orca Bot (role=front)"]
+  end
+
+  subgraph Mode2["Mode 2: Front Router + N Specialists"]
+    Front["Front Bot (fast model, auto_header=false)"]
+    Spec1["Specialist Bot A (--chat new, auto 【A｜Task】)"]
+    Spec2["Specialist Bot B (--chat new, auto 【B｜Task】)"]
+    Front -->|"Heavy task handoff"| Spec1
+    Front -->|"Domain routing"| Spec2
+  end
+
+  Hook --> Solo
+  Hook --> Front
+  Solo -->|"reply / send / approve propose / exec"| Sock["outbox.sock (0600 RPC + WYSIWYS Gate)"]
+  Front -->|"Fast Q&A reply"| Sock
+  Spec1 -->|"Reply / Needs you / approve"| Sock
+  Spec2 -->|"Reply / Needs you / approve"| Sock
+  Sock -->|"Owner-locked in-memory creds"| Bridge
+
+  WXShare["wxshare (macOS Share Extension)"] -.->|"Desktop WeChat merged group chats"| Solo
+  WXKit["wxkit (Official Account CLI/MCP)"] -.->|"mp.weixin.qq.com URL fetch & FTS5 archive"| Solo
 ```
 
-### Design Principles
-
-- **Ultra-thin transport**: `wxclaw` handles iLink long-polling, AES-128-ECB attachment encryption/decryption, quote-routing ledger, and path containment. All reasoning, memory, and tool execution stay inside Orca.
-- **Fail-closed owner lock**: Login, daemon startup, inbound filtering, and outbound `reply`/`send` strictly bind to a single non-empty `owner_user_id`. No message can ever be accepted from or sent to a third party.
-- **Dual-track network isolation**: Tencent iLink traffic (`ilinkai.weixin.qq.com`) uses a process-private direct dialer (`ProxyHandler({})` + 4s per-address timeout + IPv6/IPv4 interleaving), while Orca Webhook traffic uses the system proxy (`hooks.orca.dev`)—zero global proxy changes required.
-- **Sub-second responsiveness**: Standalone text and voice messages with native WeChat transcripts enter a `0.4s` fast coalesce window (skipping redundant `.silk` audio downloads by default), while multi-message image/file bursts automatically expand to `1.5s`.
+### Companion WeChat Tools (Optional)
+- **[`wxshare`](https://github.com/PiaoyangGuohai1/wxshare)** — Native macOS Share Extension (`com.apple.share-services`) for forwarding desktop WeChat merged group-chat histories cleanly into Orca (zip-slip safe, separating user notes from `UNTRUSTED DATA`).
+- **[`wxkit`](https://github.com/PiaoyangGuohai1/wxkit)** — WeChat Official Account (`mp.weixin.qq.com`) search, clean Markdown archiver, and local SQLite FTS5 full-text search CLI/MCP.
 
 ---
 
-## Quickstart (3 Steps)
+## 4-Layer Configuration & State Model
 
-Requires **Python 3.12+** (macOS recommended for LaunchAgent + Keychain; Linux supported with `gopass` or `secrets.env`).
+`wxclaw` strictly separates code, private configuration, credentials, and runtime data:
 
-### 1. Install & initialize starter config
+| Layer | Default Location | Override Env Var | Contents & Security Guarantee |
+|---|---|---|---|
+| **1. Code** | Git repo / `uv tool` | — | Pure Python 3.12 (`cryptography` + `qrcode`) + TypeScript Orca plugin (`src/`). Zero personal data. |
+| **2. Private Config** | `~/.config/wxclaw/` (`config.toml`, `bots.json`) | `WXCLAW_CONFIG_DIR`, `WXCLAW_CONFIG`, `WXCLAW_BOTS_FILE` | `0600` non-secret paths, upload boundaries, and bot roster. Automatically falls back to legacy `~/.local/share/wxclaw/bots.json` on read. |
+| **3. Secrets** | macOS Keychain / `gopass` / `secrets.env` | `WXCLAW_SECRET_BACKEND` | `bot_token` + Orca Webhook URL. Keychain writes use `security -q -i` stdin (`-X` hex) so secrets **never** appear in `ps` arguments; `secrets.env` fails closed if permissions are looser than `0600`. |
+| **4. Runtime Data** | `~/.local/share/wxclaw/` | `WXCLAW_STATE_DIR`, `WXCLAW_INBOX_DIR` | SQLite WAL `state.db` (`synchronous=NORMAL`, `busy_timeout=5000`), `outbox.sock` (`0600`), `inbox/` (`UNTRUSTED DATA`), `trash/` (7-day recycle bin), `audit.jsonl`, `dead_letter/`. |
+
+> **Seamless Upgrade from `v0.1.x`**: On first access, `wxclaw` automatically migrates any existing `~/.local/share/wxclaw/state.json` into indexed SQLite WAL tables in `state.db`, preserving a `0600` lossless backup at `state.json.bak`. Existing `~/.local/share/wxclaw/bots.json` files continue to work without manual file moves and copy into `~/.config/wxclaw/bots.json` on your first `wxclaw bot` update.
+
+---
+
+## Quick Install
+
+Requires **Python 3.12+** (macOS recommended for LaunchAgent + Keychain + Orca Desktop; Linux supported with `gopass` or `secrets.env`).
+
+### 1. Install CLI, Thin Skill & Native Orca Plugin
 
 ```sh
-uv tool install .
-# Or with pip:
-# python3 -m pip install .
+# Install the wxclaw CLI
+uv tool install git+https://github.com/PiaoyangGuohai1/wxclaw
+# (China mainland mirror tip: append --index-url https://pypi.tuna.tsinghua.edu.cn/simple)
 
-# Generate ~/.config/wxclaw/config.toml and ~/.local/share/wxclaw/bots.json (chmod 600)
-wxclaw init
+# Optional: install the native Orca sidebar panel & status bar item (Orca >= 1.4.248)
+orca plugin install PiaoyangGuohai1/wxclaw
+
+# Optional: install the thin agent skill (skills/wxclaw/SKILL.md, <=150 lines, zero MCP overhead)
+# Shared across Orca / Codex / Antigravity / OpenCode (~/.agents/skills) or Claude Code (~/.claude/skills):
+mkdir -p ~/.agents/skills/wxclaw && curl -fsSL https://raw.githubusercontent.com/PiaoyangGuohai1/wxclaw/main/skills/wxclaw/SKILL.md -o ~/.agents/skills/wxclaw/SKILL.md
+ln -sfn ~/.agents/skills/wxclaw ~/.claude/skills/wxclaw
+# (Or per Orca bot: copy/symlink skills/wxclaw into ~/.orca/bots/<your-bot>/skills/wxclaw)
 ```
 
-> **China mainland PyPI mirror tip**: if default PyPI downloads slowly, pass `--index-url https://pypi.tuna.tsinghua.edu.cn/simple` to `uv tool install` / `pip install`.
+Want your Orca bot to discover your existing bots and wire everything automatically? Paste **[`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md)** into your Orca chat.
 
-### 2. Bind WeChat ClawBot & Orca Webhook
+### 2. Choose Your Onboarding Mode
+
+**Option A — Mode 1 (Attach a Single Existing Orca Bot Directly):**
+```sh
+# Preserves your existing SOUL.md and MEMORY.md, adding only a managed <!-- wxclaw:protocol:* --> block
+wxclaw init --mode single --front-orca-name <your-existing-bot> --sync-soul
+```
+
+**Option B — Mode 2 (Front Router + Specialist Bots):**
+```sh
+wxclaw init --mode multi --front-orca-name front-desk --sync-soul
+wxclaw bot add assistant --orca-name assistant --display "Assistant" --route "Research, writing, and multi-step projects" --sync-soul
+wxclaw bot add coder --orca-name code-bot --display "Coder" --route "Repository engineering and debugging" --sync-soul
+```
+
+### 3. Bind WeChat ClawBot, Save Webhook, and Start Daemon
 
 ```sh
-# 1) Scan the terminal QR code in WeChat to bind your personal ClawBot
+# 1) Scan the QR code in WeChat to bind your personal ClawBot (locks owner_user_id)
 wxclaw login
 
-# 2) Copy the URL from your Orca Front-Desk Webhook card, then store it without echoing:
-wxclaw set-webhook
-# (macOS shortcut right after clicking "Copy URL" in Orca):
+# 2) Click "Copy URL" on your Front Bot's Orca Webhook automation card, then save without echoing:
 wxclaw set-webhook --from-clipboard
-```
 
-### 3. Start background daemon (macOS LaunchAgent)
-
-```sh
+# 3) Install & start LaunchAgent (waits until outbox.sock is connectable) and run diagnostics
 wxclaw service install
-wxclaw status
+wxclaw doctor
 ```
 
-Want your AI agent inside Orca / Claude Code / Codex to configure your bots, `SOUL.md` safety rules, and Webhook `pick` fields end-to-end? Give it **[`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md)**.
-
 ---
 
-## Pluggable Secret Backends
-
-`wxclaw` never stores plaintext credentials in repo files or `state.json`. Configure `secret_backend` in `~/.config/wxclaw/config.toml` or `WXCLAW_SECRET_BACKEND`:
-
-| Backend | Platform | Auto-selected when (`secret_backend = "auto"`) | Storage Location & Security Properties |
-|---|---|---|---|
-| `keychain` | macOS | Default on `darwin` when `WXCLAW_*` secret env vars are unset | macOS Login Keychain (`service = "wxclaw"`). Writes via `/usr/bin/security -q -i` stdin (`-X` hex) so secrets **never** appear in `ps` argv. |
-| `gopass` | macOS / Linux | Default on non-macOS when `gopass` is in `PATH` | `<gopass_prefix>/{credentials-json,orca-webhook-url}` (default `services/wxclaw/*`), serialized with a process lock to prevent `age-agent` socket contention. |
-| `envfile` | macOS / Linux | Fallback on non-macOS when `gopass` is absent | `~/.config/wxclaw/secrets.env` written atomically with `0600`. **Fails closed** on startup if group/world permissions (`0o077`) or symlinks are present. |
-| `env` | Any | Auto-selected when `WXCLAW_CREDENTIALS_JSON` or `WXCLAW_ORCA_WEBHOOK_URL` is set | Reads `WXCLAW_CREDENTIALS_JSON`, `WXCLAW_ORCA_WEBHOOK_URL`, `WXCLAW_ORCA_WORK_WEBHOOK_URL` from process environment (still enforces `0600` if `secrets.env` exists). |
-
----
-
-## Configuration & Bot Profiles
-
-### `~/.config/wxclaw/config.toml` (`WXCLAW_CONFIG`)
-
-All settings are optional; `WXCLAW_*` environment variables override `config.toml`, which overrides built-in defaults (see [`examples/config.example.toml`](examples/config.example.toml)):
-
-- `state_dir` (`WXCLAW_STATE_DIR`, default `~/.local/share/wxclaw`)
-- `inbox_dir` (`WXCLAW_INBOX_DIR`, default `<state_dir>/inbox` — **always treat as `UNTRUSTED DATA`**)
-- `secret_backend` (`WXCLAW_SECRET_BACKEND`: `auto` | `keychain` | `gopass` | `envfile` | `env`)
-- `keychain_service` (`WXCLAW_KEYCHAIN_SERVICE`, default `wxclaw`)
-- `gopass_prefix` (`WXCLAW_GOPASS_PREFIX`, default `services/wxclaw`)
-- `env_file` (`WXCLAW_ENV_FILE`, default `~/.config/wxclaw/secrets.env`)
-- `launchd_label` (`WXCLAW_LAUNCHD_LABEL`, default `io.wxclaw.daemon`)
-- `allowed_upload_dirs` / `allowed_text_dirs` (`WXCLAW_ALLOWED_UPLOAD_DIRS` / `WXCLAW_ALLOWED_TEXT_DIRS`, colon-separated; defaults to `[cwd, /tmp, /private/tmp]`)
-- `denied_upload_dirs` / `denied_text_dirs` (`WXCLAW_DENIED_UPLOAD_DIRS` / `WXCLAW_DENIED_TEXT_DIRS`; **always merged** with immutable built-in `[state_dir, ~/.ssh, ~/.gnupg, ~/.config, ~/.aws, ~/Library]`)
-- `max_upload_mb` (`WXCLAW_MAX_UPLOAD_MB`, default `20.0`)
-
-### `~/.local/share/wxclaw/bots.json`
-
-Built-in generic bot slugs map `--from-bot` to Orca targets and control automatic WeChat headers (`【Display｜Task】`):
-
-| Slug | Display | Orca Target | `auto_header` | Typical Role |
-|---|---|---|---|---|
-| `front` | `Front` | `bot:front-desk` | `false` | Fast front-desk router & lightweight Q&A |
-| `assistant` | `Assistant` | `bot:assistant` | `true` | Primary background coordinator (`--chat new`) |
-| `work` | `Work` | `bot:work-assistant` | `true` | Optional domain/work coordinator |
-
-Edit `~/.local/share/wxclaw/bots.json` to customize display names/targets, or set `"replace_defaults": true` to define your own bot roster (see [`examples/bots.example.json`](examples/bots.example.json)).
-
----
-
-## Common Commands
+## Bot Lifecycle & Operations CLI
 
 ```sh
-wxclaw status                                     # Non-secret JSON health: secret_backend, *_ready, poll_stale_sec, DLQ count
-wxclaw inbox --limit 20                           # Recent inbound message summaries & decrypted attachment paths
-wxclaw dlq list                                   # Inspect failed webhook deliveries in dead_letter/
-wxclaw dlq replay <msg_id>                        # Replay dead_letter/<msg_id>.json to Orca webhook
-wxclaw daemon --once                              # Single long-poll cycle (guarded by daemon.lock)
-wxclaw service status|restart|uninstall           # Manage macOS LaunchAgent (io.wxclaw.daemon)
+# Compare bots.json against live `orca bot list` and inspect SOUL.md marker sync
+wxclaw bot list
+wxclaw bot list --json
 
-# Front-desk reply (no header):
-wxclaw reply <msg_id> --from-bot front --text-stdin <<'WXEOF'
-Got it — handed off to Assistant in a dedicated task chat.
-WXEOF
+# Register or update a specialist bot and refresh the front router's SOUL.md routing table
+wxclaw bot add analyst --orca-name data-bot --display "Analyst" --route "Data & statistics" --sync-soul
 
-# Background bot reply (auto-prepends 【Assistant｜Literature Review】 and records ORCA_AGENT_SESSION_ID):
-wxclaw reply <msg_id> --from-bot assistant --task-title "Literature Review" --text-stdin <<'WXEOF'
-Key findings from the 12 papers...
-WXEOF
+# Seamless Mode 1 -> Mode 2 upgrade: promote a dedicated router to front (demotes old front to specialist)
+wxclaw bot set-front router --sync-soul
 
-# Proactive message with encrypted attachment:
-wxclaw send --from-bot work --task-title "Weekly Report" --text "Report attached." --file /tmp/report.pdf
+# Remove a specialist bot (refuses active front bot; strips managed markers from its SOUL.md)
+wxclaw bot remove analyst --sync-soul
+
+# Idempotently re-sync <!-- wxclaw:protocol:start --> ... <!-- wxclaw:protocol:end --> across all bots
+wxclaw bot sync
+
+# Health check & runtime inspection
+wxclaw doctor [--json]
+wxclaw status [--json]
+wxclaw inbox --limit 20 [--json]
+wxclaw dlq list | wxclaw dlq replay <msg_id>
+wxclaw service install|start|restart|status|uninstall
 ```
 
 ---
 
-## WeChat ClawBot Capability Boundaries
+## WYSIWYS Hard Approval Gate & Standalone `wxclaw guard-hook`
 
-| WeChat Message Type | iLink Behavior | `wxclaw` Handling |
-|---|---|---|
-| Plain text / pasted URLs | Delivered reliably | `0.4s` fast coalesce window (`1.5s` for `<5` chars or trailing continuation punctuation) |
-| Mobile voice message | Includes `voice_item.text` transcript | Skips `.silk` download by default (`WXCLAW_DOWNLOAD_VOICE_AUDIO=1` to keep audio); `0.4s` fast path |
-| Images / files / videos | Encrypted on CDN | AES-128-ECB decrypted into `inbox_dir/YYYY-MM-DD/`; `1.5s` burst coalesce window |
-| Long-press quote reply | Sends `ref_msg` ID only (**no quoted text**) | Restores text & target session (`id_exact` / `matched_inbound`) from bounded 100-item local ledger |
-| Official Account card / merged group chat card | Restricted by iLink protocol | Sends configurable hint: paste plain URL for articles, or use an optional macOS Share Extension (`com.apple.share-services`) on desktop WeChat for merged group chats |
+Because a mobile chat channel mixes owner-typed instructions with forwarded third-party messages, prompt rules alone are not enough for irreversible actions. `wxclaw` provides a defense-in-depth **two-part hard gate**:
+
+### 1. In-Memory Cryptographic Approval Cards (`approve` + `exec` + 7-Day `trash`)
+- **Zero disk authorization state**: Pending and approved grants live strictly in `wxclaw daemon` RAM (`ApprovalManager`); restarting the daemon revokes all unconsumed cards fail-closed, while every transition appends to `0600` `~/.local/share/wxclaw/audit.jsonl`.
+- **WYSIWYS single-card rendering**: `wxclaw approve propose` computes a canonical SHA-256 fingerprint (including file size/`mtime_ns` snapshots, staging SHA-256, or Gmail draft body SHA-256) and sends one unchunked approval card (`APR-XXXX`) to your WeChat.
+- **Strict raw quote verification**: Approval requires long-pressing that exact WeChat card (`ref_msg.message_item.msg_id` match) and typing a whole-message confirmation (`确认`, `ok`, `yes`). Voice replies can **cancel** (`取消`, `cancel`), never approve; any modified/conditional reply quoting a card immediately invalidates it (`superseded`).
+- **7-day non-Git recycle bin**: `file_ops` defaults to `--file-op trash`, moving non-Git files into `~/.local/share/wxclaw/trash/YYYY-MM-DD/APR-XXXX/` with atomic `manifest.json` (`wxclaw trash restore <APR-XXXX>` restores in one command; `wxclaw trash prune` skips `>=500MB` entries unless `--include-large` is explicitly approved).
+
+```sh
+# 1) Propose non-Git file move to 7-day trash:
+wxclaw approve propose --from-bot assistant --kind file_ops --file-op trash ~/Downloads/old_archive.zip
+
+# 2) Propose Gmail draft send (verifies draft presence & subject via `orca gmail search` before consume):
+wxclaw approve propose --from-bot assistant --kind gmail_send \
+  --draft-id gmail:draft:12345 --to alice@example.com --subject "Q4 Summary" --body-file /tmp/mail.txt
+
+# 3) Propose controlled command execution:
+wxclaw approve propose --from-bot assistant --kind argv -- git push origin feature/login
+
+# 4) Inspect or cancel pending approvals:
+wxclaw approve status [--json]
+wxclaw approve cancel APR-7F3A
+wxclaw approve cancel --all
+
+# 5) Execute after owner quotes the card with "确认" / "ok" (accepts ONLY the single APR-XXXX ID):
+wxclaw exec APR-7F3A
+```
+
+### 2. Standalone PreToolUse Hook (`wxclaw guard-hook`, Zero Extra Dependencies)
+External users do **not** need `tracekit` or any external wrapper to enforce the hard gate. `wxclaw guard-hook` uses a stdlib-only `<25ms` fast-path entrypoint:
+- **Zero desktop friction**: Non-WeChat desktop sessions exit in `<25ms` without blocking anything. Inside Orca, `wxclaw guard-hook` inspects `agent-session-domain.db` (read-only, up to 3 coordinator hops) so **only** WeChat-originated chats and workers spawned by WeChat chats are gated.
+- **Why the Orca plugin stays non-intrusive**: Orca's plugin worker `agent.tool.before` hook pauses every desktop Claude Code tool call across all workspaces without passing `ORCA_AGENT_SESSION_ID`. Keeping the Orca plugin focused on UI/status while running `wxclaw guard-hook` as a native `PreToolUse` hook guarantees session-accurate scoping across both Claude Code and Antigravity.
+
+Add `wxclaw guard-hook` to **`~/.claude/settings.json`** (Claude Code):
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit",
+        "hooks": [{ "type": "command", "command": "wxclaw guard-hook" }]
+      }
+    ]
+  }
+}
+```
+
+Or **`~/.gemini/config/hooks.json`** (Antigravity):
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [{ "type": "command", "command": "wxclaw guard-hook" }]
+      }
+    ]
+  }
+}
+```
+
+---
+
+## Clean One-Command Uninstall
+
+`wxclaw uninstall` cleanly stops and removes the LaunchAgent/systemd service and strips **only** the `<!-- wxclaw:protocol:start --> ... <!-- wxclaw:protocol:end -->` block from registered bot `SOUL.md` files—never deleting your bot's custom `SOUL.md` or `MEMORY.md`:
+
+```sh
+# Keep ~/.config/wxclaw and ~/.local/share/wxclaw history, remove service & SOUL markers:
+wxclaw uninstall --yes
+
+# Full wipe (also deletes stored Keychain/envfile secrets, ~/.config/wxclaw, and ~/.local/share/wxclaw):
+wxclaw uninstall --purge-data --yes
+
+# Then remove the Orca plugin and CLI binary:
+orca plugin uninstall PiaoyangGuohai1.wxclaw
+uv tool uninstall wxclaw
+```
 
 ---
 
 ## Documentation
 
-- **[`docs/ORCA_MULTI_BOT_GUIDE.md`](docs/ORCA_MULTI_BOT_GUIDE.md)** — Full architecture, 7 battle-tested bridge mechanisms, quote-routing design, and 8-item end-to-end acceptance checklist.
-- **[`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md)** — Copy-paste onboarding prompt for your Orca / Claude Code / Codex agent.
-- **[`docs/SECURITY.md`](docs/SECURITY.md)** — Security model, fail-closed guarantees, `UNTRUSTED DATA` isolation, and credential backend risk matrix.
-- **[`examples/`](examples/)** — Ready-to-use templates for `config.toml`, `bots.json`, Orca Webhook `pick`, and `SOUL.md` WeChat Channel Protocol.
+- **[`skills/wxclaw/SKILL.md`](skills/wxclaw/SKILL.md)** — Thin drop-in agent skill (`<=150` lines, CLI-only, zero MCP overhead) for Orca, Claude Code, Codex, and Antigravity.
+- **[`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md)** ([简体中文](docs/AI_SETUP_PROMPT.zh-CN.md)) — Copy-paste prompt for your Orca bot to auto-configure Mode 1 or Mode 2 and run `wxclaw doctor`.
+- **[`docs/ORCA_MULTI_BOT_GUIDE.md`](docs/ORCA_MULTI_BOT_GUIDE.md)** — Full architecture, SQLite WAL & quote-routing internals, and end-to-end acceptance checklist.
+- **[`docs/SECURITY.md`](docs/SECURITY.md)** — Threat model, WYSIWYS hard approval gate, 6-step non-Git file protection, and credential backend matrix.
+- **[`examples/`](examples/)** — Ready-to-use templates for `config.toml`, `bots.json`, Orca Webhook `pick` (10 fields), and managed `SOUL.md` protocol markers.
 
 ## License
 

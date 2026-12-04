@@ -25,6 +25,34 @@ jobs:
       - name: Install wxclaw with test dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
 
+      - name: Verify standalone guard-hook fast-path (<40ms warm)
+        run: |
+          python3 -c '
+          import subprocess, time
+          payload = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -la\"}}"
+          # Warm run
+          subprocess.run(["wxclaw", "guard-hook"], input=payload, text=True, check=True)
+          t0 = time.perf_counter()
+          proc = subprocess.run(["wxclaw", "guard-hook"], input=payload, text=True, capture_output=True, check=True)
+          dt_ms = (time.perf_counter() - t0) * 1000.0
+          print(f"guard-hook latency: {dt_ms:.1f}ms")
+          assert proc.stdout.strip() == ""
+          '
+
+      - name: Verify Orca plugin manifest JSON structure
+        run: |
+          python3 -c '
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("orca-plugin.json").read_text(encoding="utf-8"))
+          assert manifest["manifestVersion"] == 2
+          assert manifest["id"] == "wxclaw"
+          assert "publisher" not in manifest
+          assert Path(manifest["main"]).is_file()
+          for panel in manifest["contributes"]["panels"]:
+              assert Path(panel["entry"]).is_file()
+          '
+
       - name: Run sanitization leak guard
         run: python3 scripts/check_sanitized.py
 

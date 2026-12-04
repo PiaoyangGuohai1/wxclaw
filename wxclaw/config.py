@@ -1,4 +1,11 @@
-"""Externalized TOML + environment configuration for `wxclaw` (Python 3.12 `tomllib`)."""
+"""Externalized 4-layer TOML + environment configuration for `wxclaw` (Python 3.12 `tomllib`).
+
+Layer separation:
+1. Code (Git repository / package)
+2. Private config (`~/.config/wxclaw/config.toml` + `bots.json`, overridable via `WXCLAW_CONFIG_DIR` / `WXCLAW_BOTS_FILE`)
+3. Secrets (`keychain` default on macOS / `gopass` / `0600` `secrets.env`)
+4. Runtime state & untrusted attachments (`~/.local/share/wxclaw/state.db`, `inbox/`, `trash/`, `audit.jsonl`)
+"""
 
 from __future__ import annotations
 
@@ -31,17 +38,61 @@ class ConfigError(ValueError):
     """Raised when `config.toml` or `WXCLAW_*` environment settings are invalid."""
 
 
-def default_config_dir(home: Path | None = None) -> Path:
+def _expand_path(raw: str | Path, *, home: Path | None = None) -> Path:
+    if isinstance(raw, Path):
+        raw_str = str(raw)
+    else:
+        raw_str = str(raw).strip()
+    if not raw_str:
+        raise ConfigError("Configured path value must be non-empty")
+    if home is not None:
+        eff_home = home.expanduser()
+        if raw_str == "~":
+            return eff_home
+        if raw_str.startswith("~/"):
+            return eff_home / raw_str[2:]
+    return Path(raw_str).expanduser()
+
+
+def default_config_dir(
+    home: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    env = environ if environ is not None else (os.environ if home is None else {})
+    raw_dir = env.get("WXCLAW_CONFIG_DIR", "").strip()
+    if raw_dir:
+        return _expand_path(raw_dir, home=home)
     base = (home if home is not None else Path.home()).expanduser()
     return base / ".config" / "wxclaw"
 
 
-def default_config_path(home: Path | None = None) -> Path:
-    return default_config_dir(home) / "config.toml"
+def default_config_path(
+    home: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    return default_config_dir(home, environ=environ) / "config.toml"
 
 
-def default_env_file(home: Path | None = None) -> Path:
-    return default_config_dir(home) / "secrets.env"
+def default_bots_path(
+    home: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    env = environ if environ is not None else (os.environ if home is None else {})
+    raw_bots = env.get("WXCLAW_BOTS_FILE", "").strip()
+    if raw_bots:
+        return _expand_path(raw_bots, home=home)
+    return default_config_dir(home, environ=environ) / "bots.json"
+
+
+def default_env_file(
+    home: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    return default_config_dir(home, environ=environ) / "secrets.env"
 
 
 def default_state_dir(home: Path | None = None) -> Path:
@@ -96,22 +147,6 @@ def default_allowed_upload_dirs(
     return _dedup_paths(roots)
 
 
-def _expand_path(raw: str | Path, *, home: Path | None = None) -> Path:
-    if isinstance(raw, Path):
-        raw_str = str(raw)
-    else:
-        raw_str = str(raw).strip()
-    if not raw_str:
-        raise ConfigError("Configured path value must be non-empty")
-    if home is not None:
-        eff_home = home.expanduser()
-        if raw_str == "~":
-            return eff_home
-        if raw_str.startswith("~/"):
-            return eff_home / raw_str[2:]
-    return Path(raw_str).expanduser()
-
-
 def _parse_colon_paths(raw: str, *, home: Path | None = None) -> tuple[Path, ...]:
     parts = [seg.strip() for seg in raw.split(":") if seg.strip()]
     return _dedup_paths(_expand_path(seg, home=home) for seg in parts)
@@ -133,6 +168,7 @@ class WxclawConfig:
     config_path: Path
     state_dir: Path
     inbox_dir: Path
+    bots_file: Path | None = None
     secret_backend: str = DEFAULT_SECRET_BACKEND
     gopass_prefix: str = DEFAULT_GOPASS_PREFIX
     keychain_service: str = DEFAULT_KEYCHAIN_SERVICE
@@ -147,12 +183,32 @@ class WxclawConfig:
     unsupported_msg_notice: str = DEFAULT_UNSUPPORTED_MSG_NOTICE
 
     @property
+    def config_dir(self) -> Path:
+        return self.config_path.parent
+
+    @property
     def state_path(self) -> Path:
+        return self.state_dir / "state.db"
+
+    @property
+    def legacy_state_json_path(self) -> Path:
         return self.state_dir / "state.json"
 
     @property
     def bots_path(self) -> Path:
+        return self.bots_file if self.bots_file is not None else (self.config_dir / "bots.json")
+
+    @property
+    def legacy_bots_path(self) -> Path:
         return self.state_dir / "bots.json"
+
+    def resolve_bots_path(self) -> Path:
+        """Return active `bots.json` path, falling back to legacy `<state_dir>/bots.json` for read compatibility."""
+        if self.bots_file is not None or self.bots_path.is_file():
+            return self.bots_path
+        if self.legacy_bots_path.is_file():
+            return self.legacy_bots_path
+        return self.bots_path
 
     @property
     def log_path(self) -> Path:
@@ -180,7 +236,7 @@ def load_config(
     elif env_cfg:
         resolved_cfg_path = _expand_path(env_cfg, home=eff_home)
     else:
-        resolved_cfg_path = default_config_path(eff_home)
+        resolved_cfg_path = default_config_path(eff_home, environ=env)
 
     toml_data: dict[str, Any] = {}
     if resolved_cfg_path.is_file():
@@ -212,6 +268,9 @@ def load_config(
         else (state_dir / "inbox")
     )
 
+    raw_bots_file = env.get("WXCLAW_BOTS_FILE", "").strip() or toml_data.get("bots_file")
+    bots_file = _expand_path(raw_bots_file, home=eff_home) if raw_bots_file else None
+
     raw_backend = (
         env.get("WXCLAW_SECRET_BACKEND", "").strip()
         or str(toml_data.get("secret_backend") or DEFAULT_SECRET_BACKEND).strip()
@@ -240,7 +299,7 @@ def load_config(
     env_file = (
         _expand_path(raw_env_file, home=eff_home)
         if raw_env_file
-        else default_env_file(eff_home)
+        else default_env_file(eff_home, environ=env)
     )
 
     raw_label = (
@@ -345,6 +404,7 @@ def load_config(
         config_path=resolved_cfg_path,
         state_dir=state_dir,
         inbox_dir=inbox_dir,
+        bots_file=bots_file,
         secret_backend=raw_backend,
         gopass_prefix=raw_gopass_prefix,
         keychain_service=raw_keychain_service,
@@ -362,14 +422,17 @@ def load_config(
 
 def render_starter_config_toml() -> str:
     """Render starter `~/.config/wxclaw/config.toml` created by `wxclaw init`."""
-    return """# wxclaw configuration (TOML)
+    return """# wxclaw configuration (4-layer model: Code / ~/.config/wxclaw / Secrets / ~/.local/share/wxclaw)
 # Environment variables (WXCLAW_*) override values in this file.
 
-# Runtime state & decrypted inbound attachment directory (treat inbox_dir as UNTRUSTED DATA)
+# Layer 2: Bot registry location (defaults to ~/.config/wxclaw/bots.json)
+# bots_file = "~/.config/wxclaw/bots.json"
+
+# Layer 4: Runtime SQLite WAL state & decrypted inbound attachment directory (treat inbox_dir as UNTRUSTED DATA)
 state_dir = "~/.local/share/wxclaw"
 inbox_dir = "~/.local/share/wxclaw/inbox"
 
-# Secret backend: "auto" | "keychain" | "gopass" | "envfile" | "env"
+# Layer 3: Secret backend: "auto" | "keychain" | "gopass" | "envfile" | "env"
 # "auto" selects macOS Keychain on macOS, gopass on Linux if installed, else secrets.env.
 secret_backend = "auto"
 keychain_service = "wxclaw"

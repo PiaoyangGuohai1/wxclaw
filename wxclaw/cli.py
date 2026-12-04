@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,11 +19,34 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from wxclaw.approvals import (
+    APPROVAL_ID_RE,
+    DEFAULT_LARGE_FILE_THRESHOLD_MB,
+    DEFAULT_PENDING_TTL_SEC,
+    DEFAULT_TRASH_RETENTION_DAYS,
+    ApprovalError,
+    _resolve_target_path_preserve_leaf_symlink,
+    execute_file_ops,
+    format_human_bytes,
+    list_trash_entries,
+    prune_trash_entries,
+    resolve_orca_binary,
+    restore_trash_entry,
+)
 from wxclaw.bots import (
+    BotLifecycleError,
+    add_or_update_bot,
     apply_auto_header,
+    has_managed_soul_block,
+    load_bot_registry,
+    query_live_orca_bots,
+    remove_bot_profile,
     render_starter_bots_json,
     resolve_bot,
     sanitize_task_title,
+    set_front_bot,
+    strip_bot_soul_file,
+    sync_all_bot_souls,
 )
 from wxclaw.bridge import (
     DEFAULT_COALESCE_WINDOW_SEC,
@@ -38,6 +63,7 @@ from wxclaw.config import (
     load_config,
     render_starter_config_toml,
 )
+from wxclaw.guard import main_guard_hook
 from wxclaw.outbox import (
     DEFAULT_OUTBOX_READ_TIMEOUT_SEC,
     OutboxConnectError,
@@ -57,11 +83,13 @@ from wxclaw.secrets import (
     redact_text,
 )
 from wxclaw.service import (
+    DEFAULT_SOCKET_WAIT_TIMEOUT_SEC,
     get_service_status,
     install_service,
     is_service_loaded,
     plist_path_for_label,
     restart_service,
+    start_service,
     uninstall_service,
 )
 from wxclaw.state import (
@@ -89,6 +117,23 @@ def _resolve_state_store(
     if raw_state_path and str(raw_state_path).strip():
         return StateStore(Path(str(raw_state_path)).expanduser())
     return StateStore(cfg.state_path)
+
+
+def _effective_bots_path(
+    args: argparse.Namespace,
+    cfg: WxclawConfig,
+    s_store: StateStore | None = None,
+    *,
+    for_write: bool = False,
+) -> Path:
+    explicit_bots = getattr(args, "bots_path", None)
+    if explicit_bots and str(explicit_bots).strip():
+        return Path(str(explicit_bots)).expanduser()
+    if not for_write and s_store is not None:
+        adj = s_store.state_path.parent / "bots.json"
+        if adj.is_file() and not cfg.bots_path.is_file() and cfg.bots_file is None:
+            return adj
+    return cfg.bots_path if for_write else cfg.resolve_bots_path()
 
 
 def _atomic_write_chmod_600(dest: Path, content: str) -> None:
@@ -159,12 +204,15 @@ def _display_login_qr(qrcode_url: str, *, png_path: Path | None, out: Any) -> No
 def cmd_init(
     args: argparse.Namespace,
     *,
+    input_fn: Callable[[str], str] = input,
+    orca_bots_Discoverer: Callable[[], tuple[bool, dict[str, dict[str, Any]]]] | None = None,
+    home: Path | None = None,
     out: Any = sys.stdout,
     err: Any = sys.stderr,
 ) -> int:
     try:
         explicit_cfg = getattr(args, "config_path", None) or getattr(args, "config", None)
-        cfg = load_config(explicit_cfg)
+        cfg = load_config(explicit_cfg, home=home)
     except ConfigError as exc:
         err.write(f"init error: {exc}\n")
         return 1
@@ -176,8 +224,57 @@ def cmd_init(
         if raw_state_dir and str(raw_state_dir).strip()
         else cfg.state_dir
     )
-    target_bots_path = target_state_dir / "bots.json"
+    raw_bots_path = getattr(args, "bots_path", None)
+    if raw_bots_path and str(raw_bots_path).strip():
+        target_bots_path = Path(str(raw_bots_path)).expanduser()
+    elif cfg.bots_file is not None:
+        target_bots_path = cfg.bots_file
+    else:
+        target_bots_path = target_cfg_path.parent / "bots.json"
+
     force = bool(getattr(args, "force", False))
+    interactive = bool(getattr(args, "interactive", False))
+    front_orca_name = str(getattr(args, "front_orca_name", "") or "").strip()
+    front_slug = str(getattr(args, "front_slug", "front") or "front").strip()
+    front_display = str(getattr(args, "front_display", "") or "").strip()
+    front_soul_path = str(getattr(args, "front_soul_path", "") or "").strip()
+    raw_mode = getattr(args, "mode", None)
+
+    if interactive and not front_orca_name:
+        discover = orca_bots_Discoverer or query_live_orca_bots
+        orca_ok, live_bots = discover()
+        unique_ids: list[str] = []
+        for item in live_bots.values():
+            bid = str(item.get("id") or "").strip()
+            if bid and bid not in unique_ids:
+                unique_ids.append(bid)
+        if orca_ok and unique_ids:
+            out.write("Detected existing Orca bots:\n")
+            for idx, bid in enumerate(unique_ids, start=1):
+                out.write(f"  {idx}. {bid}\n")
+            choice = input_fn("Select front-desk Orca bot name or number (Enter for default 'front-desk'): ").strip()
+            if choice.isdigit() and 1 <= int(choice) <= len(unique_ids):
+                front_orca_name = unique_ids[int(choice) - 1]
+            elif choice:
+                front_orca_name = choice
+        else:
+            choice = input_fn("Enter front-desk Orca bot name (Enter for default 'front-desk'): ").strip()
+            if choice:
+                front_orca_name = choice
+
+    eff_mode = str(raw_mode) if raw_mode in {"single", "multi"} else ("single" if front_orca_name else "multi")
+
+    try:
+        bots_content = render_starter_bots_json(
+            front_orca_name=front_orca_name,
+            front_slug=front_slug,
+            front_display=front_display,
+            front_soul_path=front_soul_path,
+            mode=eff_mode,
+        )
+    except BotLifecycleError as exc:
+        err.write(f"init error: {exc}\n")
+        return 2
 
     try:
         if target_cfg_path.exists() and not force:
@@ -189,8 +286,8 @@ def cmd_init(
         if target_bots_path.exists() and not force:
             out.write(f"Skipped existing bot profiles: {target_bots_path} (pass --force to overwrite)\n")
         else:
-            _atomic_write_chmod_600(target_bots_path, render_starter_bots_json())
-            out.write(f"Wrote starter bot profiles: {target_bots_path}\n")
+            _atomic_write_chmod_600(target_bots_path, bots_content)
+            out.write(f"Wrote starter bot profiles ({eff_mode} mode): {target_bots_path}\n")
 
         inbox_dir = target_state_dir / "inbox" if raw_state_dir else cfg.inbox_dir
         inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -198,17 +295,172 @@ def cmd_init(
             os.chmod(inbox_dir, 0o700)
         except OSError:
             pass
+
+        if getattr(args, "sync_soul", False):
+            sync_res = sync_all_bot_souls(target_bots_path, home=home)
+            for item in sync_res["results"]:
+                if item.get("synced"):
+                    out.write(f"Synced SOUL.md protocol markers for '{item['slug']}': {item['soul_path']}\n")
     except OSError as exc:
         err.write(f"init error: {redact_text(str(exc))}\n")
         return 1
 
     out.write(
         "\nNext steps:\n"
-        f"  1. (Optional) Customize bot names & paths in {target_cfg_path} and {target_bots_path}\n"
+        f"  1. Review or manage bots with: wxclaw bot list  (config: {target_cfg_path}, bots: {target_bots_path})\n"
         "  2. Bind your personal WeChat ClawBot: wxclaw login\n"
         "  3. Save your Orca front-desk webhook URL: wxclaw set-webhook\n"
-        "  4. Start the background daemon (macOS LaunchAgent): wxclaw service install\n"
+        "  4. Start the background daemon: wxclaw service install && wxclaw doctor\n"
     )
+    return 0
+
+
+def cmd_bot(
+    args: argparse.Namespace,
+    *,
+    orca_bots_discoverer: Callable[[], tuple[bool, dict[str, dict[str, Any]]]] | None = None,
+    home: Path | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = load_config(getattr(args, "config", None), home=home)
+    except ConfigError as exc:
+        err.write(f"bot error: {exc}\n")
+        return 1
+
+    action = args.bot_action
+    emit_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        read_path = _effective_bots_path(args, cfg, for_write=False)
+        try:
+            registry = load_bot_registry(read_path)
+        except Exception as exc:
+            err.write(f"bot list error: {exc}\n")
+            return 1
+
+        discover = orca_bots_discoverer or query_live_orca_bots
+        orca_ok, live_bots = discover()
+        using_legacy = (
+            read_path.resolve(strict=False) == cfg.legacy_bots_path.resolve(strict=False)
+            and cfg.bots_file is None
+            and not cfg.bots_path.is_file()
+            and cfg.legacy_bots_path.is_file()
+        )
+
+        rows: list[dict[str, Any]] = []
+        for slug, prof in registry.items():
+            oname = prof.orca_name
+            live = live_bots.get(oname.lower()) if orca_ok and oname else None
+            if not orca_ok:
+                orca_status = "orca_unavailable"
+            elif live is not None:
+                orca_status = "paused" if live.get("paused") else "present"
+            else:
+                orca_status = "missing_in_orca"
+
+            soul_file = prof.resolve_soul_path(home=home)
+            soul_synced = False
+            if soul_file is not None and soul_file.is_file():
+                try:
+                    soul_synced = has_managed_soul_block(soul_file.read_text(encoding="utf-8"))
+                except OSError:
+                    soul_synced = False
+
+            rows.append(
+                {
+                    "slug": slug,
+                    "role": prof.role,
+                    "display": prof.display,
+                    "orca_target": prof.orca_target,
+                    "orca_name": oname,
+                    "auto_header": prof.auto_header,
+                    "aliases": list(prof.aliases),
+                    "route": prof.route,
+                    "orca_status": orca_status,
+                    "soul_path": str(soul_file) if soul_file else "",
+                    "soul_synced": soul_synced,
+                }
+            )
+
+        payload = {
+            "bots_path": str(read_path),
+            "file_exists": read_path.is_file(),
+            "using_legacy_bots_path": using_legacy,
+            "mode": "single" if len(rows) == 1 else "multi",
+            "orca_cli_available": orca_ok,
+            "bots": rows,
+        }
+        if emit_json:
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            return 0
+
+        out.write(f"Bot registry: {read_path} (mode={payload['mode']})\n")
+        if using_legacy:
+            out.write(
+                f"Note: reading legacy {read_path}; run 'wxclaw bot sync' or move to {cfg.bots_path}.\n"
+            )
+        for r in rows:
+            aliases_str = ",".join(r["aliases"]) if r["aliases"] else "-"
+            soul_tag = "synced" if r["soul_synced"] else "unsynced"
+            out.write(
+                f"  - {r['slug']} [{r['role']}] display={r['display']!r} target={r['orca_target']} "
+                f"orca={r['orca_status']} soul={soul_tag} aliases={aliases_str}\n"
+            )
+        return 0
+
+    write_path = _effective_bots_path(args, cfg, for_write=True)
+    # If migrating from legacy `<state_dir>/bots.json` on first write, seed from read_path first!
+    read_path = _effective_bots_path(args, cfg, for_write=False)
+    if not write_path.is_file() and read_path.is_file() and read_path != write_path:
+        _atomic_write_chmod_600(write_path, read_path.read_text(encoding="utf-8"))
+
+    try:
+        if action == "add":
+            res = add_or_update_bot(
+                write_path,
+                slug=args.slug,
+                orca_name=args.orca_name,
+                display=args.display,
+                aliases=tuple(args.alias or ()),
+                role=args.role,
+                route=args.route,
+                soul_path=args.soul_path,
+                sync_soul=bool(args.sync_soul),
+                home=home,
+            )
+        elif action == "remove":
+            res = remove_bot_profile(
+                write_path,
+                args.slug,
+                sync_soul=bool(args.sync_soul),
+                home=home,
+            )
+        elif action == "set-front":
+            res = set_front_bot(
+                write_path,
+                args.slug,
+                sync_soul=bool(args.sync_soul),
+                home=home,
+            )
+        elif action == "sync":
+            if not write_path.is_file() and read_path.is_file():
+                target_sync_path = read_path
+            else:
+                target_sync_path = write_path
+            res = sync_all_bot_souls(target_sync_path, home=home)
+        else:
+            err.write(f"Unknown bot action: {action}\n")
+            return 2
+    except (BotLifecycleError, ValueError, OSError) as exc:
+        err.write(f"bot {action} error: {exc}\n")
+        return 1
+
+    if emit_json:
+        out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+    else:
+        out.write(json.dumps(res, ensure_ascii=False) + "\n")
     return 0
 
 
@@ -235,7 +487,6 @@ def cmd_login(
     png_path: Path | None = None if args.no_png else Path(args.qr_png)
     label = cfg.launchd_label
 
-    # Avoid touching live launchd when unit tests inject a mock secret_store without service hooks
     check_loaded = (
         service_loaded_fn
         if service_loaded_fn is not None
@@ -244,7 +495,13 @@ def cmd_login(
     do_restart = (
         service_restart_fn
         if service_restart_fn is not None
-        else (lambda: restart_service(label=label, log_path=cfg.log_path))
+        else (
+            lambda: restart_service(
+                label=label,
+                log_path=cfg.log_path,
+                outbox_socket_path=cfg.state_dir / "outbox.sock",
+            )
+        )
     )
 
     try:
@@ -437,6 +694,7 @@ def cmd_daemon(
 
     s_store = _resolve_state_store(args, cfg, state_store)
     eff_inbox = inbox_root if inbox_root is not None else cfg.inbox_dir
+    eff_bots_path = _effective_bots_path(args, cfg, s_store, for_write=False)
 
     try:
         with acquire_daemon_lock(s_store.lock_path):
@@ -487,7 +745,7 @@ def cmd_daemon(
                 coalesce_window_sec=coalesce_sec,
                 secret_reloader=store.load_all_daemon_secrets,
                 secret_backend=store.backend_name,
-                bots_config_path=s_store.state_path.parent / "bots.json",
+                bots_config_path=eff_bots_path if eff_bots_path.is_file() else None,
                 unsupported_msg_notice=cfg.unsupported_msg_notice,
                 session_expired_notifier=session_expired_notifier,
                 allowed_upload_roots=cfg.allowed_upload_dirs,
@@ -540,8 +798,7 @@ def _run_outbound_command(
         return 1
 
     s_store = _resolve_state_store(args, cfg, state_store)
-    bots_cfg_path = s_store.state_path.parent / "bots.json"
-    eff_bots_path = bots_cfg_path if bots_cfg_path.is_file() else cfg.bots_path
+    eff_bots_path = _effective_bots_path(args, cfg, s_store, for_write=False)
 
     raw_from_bot = str(getattr(args, "from_bot", "") or "").strip()
     try:
@@ -596,7 +853,6 @@ def _run_outbound_command(
     use_direct = bool(getattr(args, "direct", False))
 
     if not use_direct:
-        # Resolve relative --file paths on the CLI side before crossing outbox.sock.
         resolved_file_strs = [str(Path(p).expanduser().resolve()) for p in raw_files]
         req_id = (request_id or "").strip() or uuid.uuid4().hex
         eff_deadline = (
@@ -709,36 +965,32 @@ def _run_outbound_command(
             max_upload_mb=eff_max_mb,
         )
     except PartialOutboundDeliveryError as partial_exc:
-        with s_store.transaction() as fresh_state:
-            StateStore.record_outbound(
-                fresh_state,
-                in_reply_to_msg_id=args.msg_id if is_reply else "",
-                client_ids=partial_exc.client_ids,
-                server_message_ids=partial_exc.server_message_ids,
-                from_bot=from_bot,
-                chat_id=chat_id,
-                task_title=clean_task_title,
-                text=partial_exc.delivered_text or text,
-                file_names=partial_exc.delivered_file_names,
-            )
+        s_store.append_outbound(
+            in_reply_to_msg_id=args.msg_id if is_reply else "",
+            client_ids=partial_exc.client_ids,
+            server_message_ids=partial_exc.server_message_ids,
+            from_bot=from_bot,
+            chat_id=chat_id,
+            task_title=clean_task_title,
+            text=partial_exc.delivered_text or text,
+            file_names=partial_exc.delivered_file_names,
+        )
         err.write(f"send failed: {redact_text(str(partial_exc), [creds.bot_token])}\n")
         return 1
     except Exception as exc:
         err.write(f"send failed: {redact_text(str(exc), [creds.bot_token])}\n")
         return 1
 
-    with s_store.transaction() as fresh_state:
-        StateStore.record_outbound(
-            fresh_state,
-            in_reply_to_msg_id=args.msg_id if is_reply else "",
-            client_ids=summary.get("client_ids") or [],
-            server_message_ids=summary.get("server_message_ids") or [],
-            from_bot=from_bot,
-            chat_id=chat_id,
-            task_title=clean_task_title,
-            text=text,
-            file_names=[p.name for p in file_paths],
-        )
+    s_store.append_outbound(
+        in_reply_to_msg_id=args.msg_id if is_reply else "",
+        client_ids=summary.get("client_ids") or [],
+        server_message_ids=summary.get("server_message_ids") or [],
+        from_bot=from_bot,
+        chat_id=chat_id,
+        task_title=clean_task_title,
+        text=text,
+        file_names=[p.name for p in file_paths],
+    )
 
     out.write(json.dumps(summary, ensure_ascii=False) + "\n")
     return 0
@@ -815,6 +1067,8 @@ def cmd_status(
         "last_poll_ok_at": state.last_poll_ok_at or None,
         "poll_stale_sec": poll_stale_sec,
         "last_error": last_error,
+        "config_path": str(cfg.config_path),
+        "bots_path": str(_effective_bots_path(args, cfg, s_store, for_write=False)),
         "state_path": str(s_store.state_path),
         "dead_letter_count": s_store.count_dead_letters(),
         "recent_messages_count": len(state.messages),
@@ -961,12 +1215,13 @@ def cmd_dlq(
         target_ids = list(dict.fromkeys([primary_id, *merged_ids]))
         dlq_file_str = str(dlq_file)
 
-        with s_store.transaction() as st:
-            for mid in target_ids:
-                StateStore.update_delivery_status(st, mid, status="delivered")
-            for mid, rec in st.messages.items():
-                if isinstance(rec, dict) and rec.get("dead_letter_path") == dlq_file_str:
-                    StateStore.update_delivery_status(st, mid, status="delivered")
+        st = s_store.load()
+        extra_dlq_ids = [
+            mid
+            for mid, rec in st.messages.items()
+            if isinstance(rec, dict) and rec.get("dead_letter_path") == dlq_file_str
+        ]
+        s_store.set_delivery_status([*target_ids, *extra_dlq_ids], status="delivered")
 
         out.write(
             json.dumps(
@@ -981,6 +1236,777 @@ def cmd_dlq(
     return 2
 
 
+def _flatten_csv_list(items: Sequence[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in items or ():
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out
+
+
+def cmd_approve(
+    args: argparse.Namespace,
+    *,
+    state_store: StateStore | None = None,
+    outbox_read_timeout: float = DEFAULT_OUTBOX_READ_TIMEOUT_SEC,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = _load_cli_config(args)
+    except ConfigError as exc:
+        err.write(f"approve error: {exc}\n")
+        return 1
+
+    s_store = _resolve_state_store(args, cfg, state_store)
+    action = args.approve_action
+
+    if action == "status":
+        aid = str(getattr(args, "approval_id", "") or "").strip().upper()
+        try:
+            resp = send_outbox_command(
+                s_store.outbox_socket_path,
+                {"op": "approve_status", "approval_id": aid},
+                read_timeout=10.0,
+            )
+        except OutboxConnectError as exc:
+            err.write(f"approve status error: wxclaw daemon is not running ({exc})\n")
+            return 1
+        except Exception as exc:
+            err.write(f"approve status error: {redact_text(str(exc))}\n")
+            return 1
+
+        if resp.get("ok") is not True or not isinstance(resp.get("result"), dict):
+            err.write(f"approve status error: {resp.get('error') or 'request failed'}\n")
+            return 1
+
+        res = resp["result"]
+        if getattr(args, "json", False) or aid:
+            out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+
+        approvals = res.get("approvals") or []
+        if not approvals:
+            out.write("No active or recent approvals in daemon memory.\n")
+            return 0
+        for item in approvals:
+            out.write(
+                f"{item['approval_id']} status={item['status']} kind={item['kind']} "
+                f"from={item['from_bot']} expires={item['expires_at']}\n"
+            )
+        return 0
+
+    if action == "cancel":
+        aid = str(getattr(args, "approval_id", "") or "").strip().upper()
+        cancel_all = bool(getattr(args, "all", False))
+        if not aid and not cancel_all:
+            err.write("approve cancel validation error: specify APR-XXXX or pass --all\n")
+            return 2
+        try:
+            resp = send_outbox_command(
+                s_store.outbox_socket_path,
+                {"op": "approve_cancel", "approval_id": aid, "cancel_all": cancel_all},
+                read_timeout=10.0,
+            )
+        except OutboxConnectError as exc:
+            err.write(f"approve cancel error: wxclaw daemon is not running ({exc})\n")
+            return 1
+        except Exception as exc:
+            err.write(f"approve cancel error: {redact_text(str(exc))}\n")
+            return 1
+
+        if resp.get("ok") is not True or not isinstance(resp.get("result"), dict):
+            err.write(f"approve cancel error: {resp.get('error') or 'request failed'}\n")
+            return 1
+
+        out.write(json.dumps(resp["result"], ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if action == "propose":
+        eff_bots_path = _effective_bots_path(args, cfg, s_store, for_write=False)
+        raw_from_bot = str(getattr(args, "from_bot", "") or "").strip()
+        try:
+            bot_profile = resolve_bot(raw_from_bot, config_path=eff_bots_path)
+        except ValueError as exc:
+            err.write(f"validation error: {exc}\n")
+            return 2
+
+        kind = str(args.kind or "").strip()
+        raw_targets = list(getattr(args, "targets", None) or [])
+        if raw_targets and raw_targets[0] == "--":
+            raw_targets = raw_targets[1:]
+
+        spec: dict[str, Any]
+        if kind == "argv":
+            if not raw_targets:
+                err.write("validation error: --kind argv requires command arguments after '--'\n")
+                return 2
+            cwd_val = str(getattr(args, "cwd", "") or "").strip() or os.getcwd()
+            spec = {
+                "argv": [str(x) for x in raw_targets],
+                "cwd": str(Path(cwd_val).expanduser().resolve(strict=False)),
+                "idempotent": bool(getattr(args, "idempotent", False)),
+                "summary": str(getattr(args, "summary", "") or ""),
+            }
+        elif kind == "file_ops":
+            if not raw_targets:
+                err.write("validation error: --kind file_ops requires at least one target path\n")
+                return 2
+            resolved_paths = [
+                str(_resolve_target_path_preserve_leaf_symlink(p)) for p in raw_targets
+            ]
+            raw_staging = str(getattr(args, "staging_file", "") or "").strip()
+            staging_resolved = (
+                str(Path(raw_staging).expanduser().resolve(strict=False)) if raw_staging else ""
+            )
+            spec = {
+                "file_op": str(getattr(args, "file_op", "trash") or "trash"),
+                "paths": resolved_paths,
+                "staging_file": staging_resolved,
+                "large_file_threshold_mb": float(
+                    getattr(args, "large_file_threshold_mb", DEFAULT_LARGE_FILE_THRESHOLD_MB)
+                ),
+            }
+        elif kind == "gmail_send":
+            to_list = _flatten_csv_list(getattr(args, "to", None))
+            cc_list = _flatten_csv_list(getattr(args, "cc", None))
+            attachments = [
+                str(x).strip()
+                for x in (getattr(args, "attachment", None) or ())
+                if str(x).strip()
+            ]
+            body_sha = str(getattr(args, "body_sha256", "") or "").strip().lower()
+            body_preview = str(getattr(args, "body_preview", "") or "").strip()
+            raw_body_file = str(getattr(args, "body_file", "") or "").strip()
+            if raw_body_file:
+                bf = Path(raw_body_file).expanduser().resolve(strict=False)
+                if not bf.is_file():
+                    err.write(f"validation error: --body-file not found: {bf}\n")
+                    return 2
+                raw_bytes = bf.read_bytes()
+                computed_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if body_sha and body_sha != computed_sha:
+                    err.write(
+                        "validation error: --body-sha256 does not match --body-file contents\n"
+                    )
+                    return 2
+                body_sha = computed_sha
+                if not body_preview:
+                    body_preview = raw_bytes.decode("utf-8", errors="replace").strip()[:120]
+
+            spec = {
+                "draft_id": str(getattr(args, "draft_id", "") or "").strip(),
+                "to": to_list,
+                "cc": cc_list,
+                "subject": str(getattr(args, "subject", "") or "").strip(),
+                "body_sha256": body_sha,
+                "body_preview": body_preview,
+                "attachments": attachments,
+                "account": str(getattr(args, "account", "") or "").strip(),
+                "message_id": str(getattr(args, "message_id", "") or "").strip(),
+            }
+        else:
+            err.write(f"validation error: unknown --kind {kind!r}\n")
+            return 2
+
+        chat_id = (
+            str(getattr(args, "chat_id", "") or "").strip()
+            or os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
+        )
+        req_payload = {
+            "op": "approve_propose",
+            "from_bot": bot_profile.slug,
+            "kind": kind,
+            "spec": spec,
+            "reply_to_msg_id": str(getattr(args, "reply_to", "") or "").strip(),
+            "chat_id": chat_id,
+            "task_title": sanitize_task_title(str(getattr(args, "task_title", "") or "")),
+            "ttl_sec": float(getattr(args, "ttl", DEFAULT_PENDING_TTL_SEC)),
+            "request_id": uuid.uuid4().hex,
+        }
+        try:
+            resp = send_outbox_command(
+                s_store.outbox_socket_path,
+                req_payload,
+                read_timeout=outbox_read_timeout,
+            )
+        except OutboxConnectError as exc:
+            err.write(f"approve propose error: wxclaw daemon outbox.sock unavailable ({exc})\n")
+            return 1
+        except Exception as exc:
+            err.write(f"approve propose error: {redact_text(str(exc))}\n")
+            return 1
+
+        if resp.get("ok") is True and isinstance(resp.get("result"), dict):
+            out.write(json.dumps(resp["result"], ensure_ascii=False) + "\n")
+            return 0
+        err.write(f"approve propose failed: {resp.get('error') or 'request failed'}\n")
+        return 1
+
+    err.write(f"Unknown approve action: {action}\n")
+    return 2
+
+
+def cmd_exec(
+    args: argparse.Namespace,
+    *,
+    state_store: StateStore | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    exec_timeout: float = 300.0,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    clean_id = str(getattr(args, "approval_id", "") or "").strip().upper()
+    if not APPROVAL_ID_RE.match(clean_id):
+        err.write(f"exec validation error: invalid approval_id {clean_id!r} (expected APR-XXXX)\n")
+        return 2
+
+    try:
+        cfg = _load_cli_config(args)
+    except ConfigError as exc:
+        err.write(f"exec config error: {exc}\n")
+        return 1
+
+    s_store = _resolve_state_store(args, cfg, state_store)
+    try:
+        consume_resp = send_outbox_command(
+            s_store.outbox_socket_path,
+            {"op": "approve_consume", "approval_id": clean_id},
+            read_timeout=30.0,
+        )
+    except OutboxConnectError as exc:
+        err.write(f"exec error: wxclaw daemon outbox.sock unavailable ({exc})\n")
+        return 1
+    except Exception as exc:
+        err.write(f"exec error: {redact_text(str(exc))}\n")
+        return 1
+
+    if consume_resp.get("ok") is not True or not isinstance(consume_resp.get("result"), dict):
+        err_msg = str(consume_resp.get("error") or "consume rejected")
+        err.write(f"exec denied: {err_msg}\n")
+        return 1
+
+    grant = consume_resp["result"]
+    kind = str(grant.get("kind") or "")
+    spec = grant.get("spec") if isinstance(grant.get("spec"), dict) else {}
+    attempt = int(grant.get("attempt") or 1)
+    max_attempts = int(grant.get("max_attempts") or 1)
+
+    exec_ok = False
+    exit_code = 1
+    stdout_str = ""
+    stderr_str = ""
+    summary_str = ""
+    err_str = ""
+    detail_payload: dict[str, Any] = {}
+
+    if kind == "file_ops":
+        trash_root = s_store.state_path.parent / "trash"
+        try:
+            detail_payload = execute_file_ops(
+                spec,
+                approval_id=clean_id,
+                trash_root=trash_root,
+            )
+            exec_ok = True
+            exit_code = 0
+            fop = str(detail_payload.get("file_op") or "")
+            if fop == "trash":
+                summary_str = (
+                    f"已移入回收站 {detail_payload.get('trashed_count', 0)} 项，"
+                    f"{format_human_bytes(int(detail_payload.get('total_bytes') or 0))}"
+                )
+            elif fop == "delete":
+                summary_str = (
+                    f"已永久删除 {detail_payload.get('deleted_count', 0)} 项，"
+                    f"{format_human_bytes(int(detail_payload.get('total_bytes') or 0))}"
+                )
+            else:
+                summary_str = f"已完成覆盖写入 {detail_payload.get('target_path', '')}"
+        except Exception as exc:
+            exec_ok = False
+            exit_code = 1
+            err_str = redact_text(str(exc))
+            stderr_str = err_str
+    elif kind in {"argv", "gmail_send"}:
+        argv = [str(x) for x in (spec.get("argv") or [])]
+        if kind == "gmail_send" and argv and argv[0] == "orca":
+            resolved_orca = resolve_orca_binary()
+            if resolved_orca:
+                argv[0] = resolved_orca
+        cwd = str(spec.get("cwd") or os.getcwd())
+        try:
+            proc = runner(
+                argv,
+                cwd=cwd,
+                shell=False,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=exec_timeout,
+            )
+            exit_code = int(proc.returncode)
+            stdout_str = proc.stdout or ""
+            stderr_str = proc.stderr or ""
+            exec_ok = exit_code == 0
+            if exec_ok:
+                summary_str = "exit_code=0"
+            else:
+                err_str = (stderr_str or stdout_str or f"exit_code={exit_code}").strip()[:200]
+        except subprocess.TimeoutExpired:
+            exec_ok = False
+            exit_code = 124
+            err_str = f"command timed out after {exec_timeout}s"
+            stderr_str = err_str
+        except Exception as exc:
+            exec_ok = False
+            exit_code = 1
+            err_str = redact_text(str(exc))
+            stderr_str = err_str
+    else:
+        err_str = f"unsupported approval kind: {kind}"
+
+    final_status = "consumed" if exec_ok else "failed"
+    try:
+        rcpt_resp = send_outbox_command(
+            s_store.outbox_socket_path,
+            {
+                "op": "approve_receipt",
+                "approval_id": clean_id,
+                "exec_ok": exec_ok,
+                "exit_code": exit_code,
+                "summary": summary_str,
+                "error": err_str,
+            },
+            read_timeout=30.0,
+        )
+        if rcpt_resp.get("ok") is True and isinstance(rcpt_resp.get("result"), dict):
+            final_status = str(rcpt_resp["result"].get("status") or final_status)
+    except Exception as exc:
+        err.write(f"warning: failed to report approve_receipt to daemon: {redact_text(str(exc))}\n")
+
+    output_obj: dict[str, Any] = {
+        "ok": exec_ok,
+        "approval_id": clean_id,
+        "kind": kind,
+        "status": final_status,
+        "attempt": attempt,
+        "max_attempts": max_attempts,
+        "exit_code": exit_code,
+    }
+    if detail_payload:
+        output_obj["details"] = detail_payload
+    if stdout_str:
+        output_obj["stdout"] = stdout_str
+    if stderr_str:
+        output_obj["stderr"] = stderr_str
+
+    out.write(json.dumps(output_obj, ensure_ascii=False) + "\n")
+    return 0 if exec_ok else (exit_code if exit_code > 0 else 1)
+
+
+def cmd_trash(
+    args: argparse.Namespace,
+    *,
+    state_store: StateStore | None = None,
+    now_epoch: float | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = _load_cli_config(args)
+    except ConfigError as exc:
+        err.write(f"trash error: {exc}\n")
+        return 1
+
+    s_store = _resolve_state_store(args, cfg, state_store)
+    trash_root = s_store.state_path.parent / "trash"
+    action = args.trash_action
+
+    if action == "list":
+        rows = list_trash_entries(trash_root)
+        if getattr(args, "json", False):
+            out.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if not rows:
+            out.write("Trash is empty.\n")
+            return 0
+        for r in rows:
+            large_note = " [LARGE >=500MB]" if r["has_large_files"] else ""
+            out.write(
+                f"[{r['trashed_at']}] {r['approval_id']} op={r['file_op']} "
+                f"items={len(r['entries'])} size={format_human_bytes(r['total_bytes'])}{large_note}\n"
+            )
+        return 0
+
+    if action == "restore":
+        try:
+            res = restore_trash_entry(args.approval_id, trash_root=trash_root)
+        except (FileNotFoundError, FileExistsError, ApprovalError) as exc:
+            err.write(f"trash restore error: {exc}\n")
+            return 1
+        out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if action == "prune":
+        res = prune_trash_entries(
+            trash_root=trash_root,
+            days=float(args.days),
+            include_large=bool(args.include_large),
+            now_epoch=now_epoch,
+        )
+        if res["skipped_large"]:
+            err.write(
+                f"Note: skipped {res['skipped_large_count']} expired entry(ies) >=500MB; "
+                "permanent deletion requires explicit owner confirmation (--include-large).\n"
+            )
+        out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    err.write(f"Unknown trash action: {action}\n")
+    return 2
+
+
+def cmd_doctor(
+    args: argparse.Namespace,
+    *,
+    secret_store: SecretStore | None = None,
+    state_store: StateStore | None = None,
+    orca_bots_discoverer: Callable[[], tuple[bool, dict[str, dict[str, Any]]]] | None = None,
+    service_checker: Callable[[], bool] | None = None,
+    plist_path: Path | None = None,
+    home: Path | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def _add_check(name: str, status: str, summary: str, **details: Any) -> None:
+        item: dict[str, Any] = {"name": name, "status": status, "summary": summary}
+        if details:
+            item["details"] = details
+        checks.append(item)
+
+    # 1. Python & uv
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    uv_bin = shutil.which("uv")
+    _add_check(
+        "python_env",
+        "ok" if sys.version_info >= (3, 12) else "fail",
+        f"Python {py_ver}" + (f", uv={uv_bin}" if uv_bin else " (uv not found in PATH)"),
+        python=py_ver,
+        uv_bin=uv_bin,
+    )
+
+    # 2. Config
+    try:
+        cfg = load_config(getattr(args, "config", None), home=home)
+        eff_bots_path = _effective_bots_path(args, cfg, for_write=False)
+        using_legacy_bots = (
+            eff_bots_path.resolve(strict=False) == cfg.legacy_bots_path.resolve(strict=False)
+            and cfg.bots_file is None
+            and not cfg.bots_path.is_file()
+            and cfg.legacy_bots_path.is_file()
+        )
+        _add_check(
+            "config",
+            "warn" if using_legacy_bots else "ok",
+            (
+                f"Config loaded ({cfg.config_path}); reading legacy {eff_bots_path}"
+                if using_legacy_bots
+                else f"Config ready ({cfg.config_path})"
+            ),
+            config_path=str(cfg.config_path),
+            config_exists=cfg.config_path.is_file(),
+            bots_path=str(eff_bots_path),
+            state_dir=str(cfg.state_dir),
+        )
+    except ConfigError as exc:
+        _add_check("config", "fail", f"Invalid config: {exc}")
+        report = {"ok": False, "healthy": False, "checks": checks}
+        if getattr(args, "json", False):
+            out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            err.write(f"[FAIL] config: {exc}\n")
+        return 1
+
+    # 3. Orca CLI
+    orca_bin = resolve_orca_binary()
+    discover = orca_bots_discoverer or query_live_orca_bots
+    orca_ok, live_bots = discover()
+    _add_check(
+        "orca_cli",
+        "ok" if orca_ok else "warn",
+        (
+            f"Orca CLI reachable ({orca_bin or 'orca'}, {len(live_bots)} bot key(s))"
+            if orca_ok
+            else "Orca CLI not reachable (start Orca desktop app or add 'orca' to PATH)"
+        ),
+        orca_bin=orca_bin,
+        reachable=orca_ok,
+    )
+
+    # 4. SQLite WAL state DB
+    s_store = _resolve_state_store(args, cfg, state_store)
+    try:
+        if s_store.state_path.exists() or (s_store.state_path.parent / "state.json").is_file():
+            pragmas = s_store.inspect_pragmas()
+            wal_ok = pragmas["journal_mode"] == "wal"
+            _add_check(
+                "state_db",
+                "ok" if wal_ok else "warn",
+                f"SQLite journal_mode={pragmas['journal_mode']} busy_timeout={pragmas['busy_timeout']}ms ({s_store.state_path})",
+                **pragmas,
+                state_path=str(s_store.state_path),
+                dead_letter_count=s_store.count_dead_letters(),
+            )
+        else:
+            _add_check(
+                "state_db",
+                "ok",
+                f"SQLite WAL path ready ({s_store.state_path}, created on first poll/send)",
+                state_path=str(s_store.state_path),
+                dead_letter_count=s_store.count_dead_letters(),
+            )
+    except Exception as exc:
+        _add_check("state_db", "fail", f"State DB error: {redact_text(str(exc))}")
+
+    # 5. Outbox socket & Secrets
+    t0 = time.perf_counter()
+    sock_status: dict[str, Any] | None = None
+    try:
+        sock_status = query_outbox_status(s_store.outbox_socket_path)
+        ping_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    except OutboxError:
+        ping_ms = None
+
+    try:
+        if sock_status is not None:
+            backend_name = str(sock_status.get("secret_backend") or cfg.secret_backend)
+            creds_ok = bool(sock_status.get("credentials_ready"))
+            webhook_ok = bool(sock_status.get("webhook_ready"))
+        else:
+            store = secret_store or create_secret_store(cfg)
+            backend_name = store.backend_name
+            creds_ok = store.has_credentials()
+            webhook_ok = store.has_webhook_url(target="default")
+        sec_status = "ok" if (creds_ok and webhook_ok) else "warn"
+        sec_hint = ""
+        if not creds_ok:
+            sec_hint += " [run 'wxclaw login']"
+        if not webhook_ok:
+            sec_hint += " [run 'wxclaw set-webhook']"
+        _add_check(
+            "secrets",
+            sec_status,
+            f"backend={backend_name} credentials_ready={creds_ok} webhook_ready={webhook_ok}{sec_hint}",
+            backend=backend_name,
+            credentials_ready=creds_ok,
+            webhook_ready=webhook_ok,
+        )
+    except SecretStoreError as exc:
+        _add_check("secrets", "fail", f"Secret store error: {exc}")
+
+    # 6. Service & Outbox Socket
+    eff_plist = plist_path if plist_path is not None else cfg.plist_path(home=home)
+    loaded = (
+        service_checker()
+        if service_checker is not None
+        else (is_service_loaded(label=cfg.launchd_label) if sys.platform == "darwin" else False)
+    )
+    _add_check(
+        "service",
+        "ok" if loaded else "warn",
+        (
+            f"LaunchAgent {cfg.launchd_label} loaded (plist={eff_plist.is_file()})"
+            if loaded
+            else f"Daemon service not loaded (run 'wxclaw service install' on macOS)"
+        ),
+        label=cfg.launchd_label,
+        plist_installed=eff_plist.is_file(),
+        launchd_loaded=loaded,
+    )
+    _add_check(
+        "outbox_socket",
+        "ok" if sock_status is not None else "warn",
+        (
+            f"outbox.sock ready ({ping_ms}ms)"
+            if sock_status is not None
+            else f"outbox.sock offline ({s_store.outbox_socket_path})"
+        ),
+        socket_path=str(s_store.outbox_socket_path),
+        ready=sock_status is not None,
+        ping_ms=ping_ms,
+    )
+
+    # 7. Bot registry health
+    try:
+        reg = load_bot_registry(eff_bots_path)
+        fronts = [s for s, p in reg.items() if p.role == "front"]
+        missing_orca = [
+            p.slug
+            for p in reg.values()
+            if orca_ok and p.orca_name and p.orca_name.lower() not in live_bots
+        ]
+        if len(fronts) != 1:
+            _add_check(
+                "bots",
+                "fail",
+                f"Expected exactly 1 'front' bot in {eff_bots_path}, found {len(fronts)}: {fronts}",
+            )
+        elif missing_orca and eff_bots_path.is_file():
+            _add_check(
+                "bots",
+                "warn",
+                f"{len(reg)} bot(s) registered (front={fronts[0]}), missing in live Orca: {missing_orca}",
+                front_bot=fronts[0],
+                count=len(reg),
+                missing_in_orca=missing_orca,
+            )
+        else:
+            _add_check(
+                "bots",
+                "ok",
+                f"{len(reg)} bot(s) registered (front={fronts[0]}, mode={'single' if len(reg) == 1 else 'multi'})",
+                front_bot=fronts[0],
+                count=len(reg),
+                mode="single" if len(reg) == 1 else "multi",
+            )
+    except Exception as exc:
+        _add_check("bots", "fail", f"Bot registry invalid: {exc}")
+
+    has_fail = any(c["status"] == "fail" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
+    report = {
+        "ok": not has_fail,
+        "healthy": (not has_fail) and (not has_warn),
+        "checks": checks,
+    }
+    if getattr(args, "json", False):
+        out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    else:
+        for c in checks:
+            tag = c["status"].upper()
+            out.write(f"[{tag}] {c['name']}: {c['summary']}\n")
+    return 1 if has_fail else 0
+
+
+def cmd_uninstall(
+    args: argparse.Namespace,
+    *,
+    secret_store: SecretStore | None = None,
+    service_uninstaller: Callable[[], dict[str, Any]] | None = None,
+    input_fn: Callable[[str], str] = input,
+    stdin: Any = sys.stdin,
+    home: Path | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = load_config(getattr(args, "config", None), home=home)
+    except ConfigError as exc:
+        err.write(f"uninstall config error: {exc}\n")
+        return 1
+
+    purge_data = bool(getattr(args, "purge_data", False))
+    confirmed = bool(getattr(args, "yes", False))
+    if not confirmed:
+        if hasattr(stdin, "isatty") and stdin.isatty():
+            scope_desc = "service + SOUL markers + ALL config/secrets/state" if purge_data else "service + SOUL markers (preserving config/state)"
+            ans = input_fn(f"Uninstall wxclaw ({scope_desc})? [y/N]: ").strip().lower()
+            if ans not in {"y", "yes"}:
+                out.write("Uninstall cancelled.\n")
+                return 0
+        else:
+            err.write("uninstall refused: pass --yes in non-interactive shells.\n")
+            return 2
+
+    # 1. Stop & remove LaunchAgent / systemd user service
+    service_removed = False
+    try:
+        if service_uninstaller is not None:
+            service_uninstaller()
+            service_removed = True
+        elif sys.platform == "darwin":
+            uninstall_service(
+                plist_path=cfg.plist_path(home=home),
+                log_path=cfg.log_path,
+                label=cfg.launchd_label,
+            )
+            service_removed = True
+    except Exception as exc:
+        err.write(f"warning: service teardown issue: {redact_text(str(exc))}\n")
+
+    eff_home = (home if home is not None else Path.home()).expanduser()
+    systemd_unit = eff_home / ".config" / "systemd" / "user" / "wxclaw.service"
+    if systemd_unit.is_file():
+        systemd_unit.unlink(missing_ok=True)
+        service_removed = True
+
+    # Clean runtime socket / lock
+    (cfg.state_dir / "outbox.sock").unlink(missing_ok=True)
+    (cfg.state_dir / "daemon.lock").unlink(missing_ok=True)
+
+    # 2. Strip managed <!-- wxclaw:protocol:* --> blocks from registered bot SOUL.md files (never delete user prose!)
+    stripped_souls: list[dict[str, Any]] = []
+    eff_bots_path = _effective_bots_path(args, cfg, for_write=False)
+    if eff_bots_path.is_file():
+        try:
+            reg = load_bot_registry(eff_bots_path)
+            for prof in reg.values():
+                info = strip_bot_soul_file(prof, home=home)
+                if info.get("stripped"):
+                    stripped_souls.append(info)
+        except Exception as exc:
+            err.write(f"warning: skipped SOUL.md marker cleanup ({exc})\n")
+
+    # 3. Optional --purge-data cleanup
+    removed_secrets: list[str] = []
+    purged_dirs: list[str] = []
+    if purge_data:
+        try:
+            store = secret_store or create_secret_store(cfg, environ={})
+            removed_secrets = store.delete_all_secrets()
+        except Exception as exc:
+            err.write(f"warning: secret cleanup issue: {redact_text(str(exc))}\n")
+
+        for d in (cfg.config_dir, cfg.state_dir):
+            if d.exists() and len(d.resolve(strict=False).parts) >= 3:
+                shutil.rmtree(d, ignore_errors=True)
+                purged_dirs.append(str(d))
+
+    follow_up_commands = [
+        "orca plugin uninstall PiaoyangGuohai1.wxclaw",
+        "uv tool uninstall wxclaw",
+    ]
+    summary = {
+        "ok": True,
+        "service_removed": service_removed,
+        "stripped_soul_files": stripped_souls,
+        "purge_data": purge_data,
+        "removed_secrets": removed_secrets,
+        "purged_dirs": purged_dirs,
+        "follow_up_commands": follow_up_commands,
+    }
+
+    if getattr(args, "json", False):
+        out.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    else:
+        out.write("wxclaw local daemon & managed SOUL.md blocks cleaned.\n")
+        if stripped_souls:
+            out.write(f"  Stripped managed protocol markers from {len(stripped_souls)} SOUL.md file(s).\n")
+        if purge_data:
+            out.write(f"  Purged directories: {purged_dirs}\n")
+        else:
+            out.write(f"  Preserved config ({cfg.config_dir}) and state ({cfg.state_dir}); pass --purge-data to remove.\n")
+        out.write("\nTo remove the Orca plugin and CLI binary, run:\n")
+        for cmd in follow_up_commands:
+            out.write(f"  {cmd}\n")
+    return 0
+
+
 def cmd_service(
     args: argparse.Namespace,
     *,
@@ -993,26 +2019,51 @@ def cmd_service(
         err.write(f"service error: {exc}\n")
         return 1
 
+    s_store = _resolve_state_store(args, cfg)
     action = args.service_action
     label = (getattr(args, "label", None) or "").strip() or cfg.launchd_label
+    wait_timeout = float(getattr(args, "wait_timeout", DEFAULT_SOCKET_WAIT_TIMEOUT_SEC))
+    no_wait = bool(getattr(args, "no_wait_socket", False))
     extra_env: dict[str, str] = {}
     if getattr(args, "config", None) or os.environ.get("WXCLAW_CONFIG", "").strip():
         extra_env["WXCLAW_CONFIG"] = str(cfg.config_path)
 
     try:
         if action == "status":
-            info = get_service_status(label=label, log_path=cfg.log_path)
+            info = get_service_status(
+                label=label,
+                log_path=cfg.log_path,
+                outbox_socket_path=s_store.outbox_socket_path,
+            )
         elif action == "install":
+            should_start = not args.no_start
             info = install_service(
                 label=label,
                 log_path=cfg.log_path,
                 extra_env=extra_env or None,
-                start=not args.no_start,
+                start=should_start,
+                outbox_socket_path=s_store.outbox_socket_path if (should_start and not no_wait) else None,
+                wait_for_socket=(should_start and not no_wait),
+                socket_wait_timeout=wait_timeout,
+            )
+        elif action == "start":
+            info = start_service(
+                label=label,
+                log_path=cfg.log_path,
+                outbox_socket_path=s_store.outbox_socket_path,
+                wait_for_socket=not no_wait,
+                socket_wait_timeout=wait_timeout,
             )
         elif action == "uninstall":
             info = uninstall_service(label=label, log_path=cfg.log_path)
         elif action == "restart":
-            info = restart_service(label=label, log_path=cfg.log_path)
+            info = restart_service(
+                label=label,
+                log_path=cfg.log_path,
+                outbox_socket_path=s_store.outbox_socket_path,
+                wait_for_socket=not no_wait,
+                socket_wait_timeout=wait_timeout,
+            )
         else:
             err.write(f"Unknown service action: {action}\n")
             return 2
@@ -1027,7 +2078,7 @@ def cmd_service(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wxclaw",
-        description="Thin WeChat ClawBot (official iLink API) <-> Orca webhook bridge CLI.",
+        description="Thin WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge CLI.",
     )
     parser.add_argument(
         "--config",
@@ -1037,29 +2088,73 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--state-path",
         default=None,
-        help="Path to chmod-600 runtime state JSON (default: <state_dir>/state.json).",
+        help="Path to chmod-600 SQLite WAL state DB (default: <state_dir>/state.db).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser(
         "init",
-        help="Generate starter config.toml and bots.json without overwriting existing files.",
+        help="Initialize ~/.config/wxclaw/{config.toml,bots.json} (single-bot or multi-bot mode).",
     )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config.toml and bots.json.")
+    p_init.add_argument("--interactive", action="store_true", help="Interactively pick an existing Orca bot.")
     p_init.add_argument(
-        "--force",
+        "--mode",
+        choices=["single", "multi"],
+        default=None,
+        help="Onboarding topology: 'single' (1 existing bot) or 'multi' (1 front router + N specialists).",
+    )
+    p_init.add_argument("--front-orca-name", default="", help="Existing Orca bot name/target for front entry.")
+    p_init.add_argument("--front-slug", default="front", help="Slug for front bot (default: front).")
+    p_init.add_argument("--front-display", default="", help="Display name for front bot.")
+    p_init.add_argument("--front-soul-path", default="", help="Optional explicit SOUL.md path for front bot.")
+    p_init.add_argument(
+        "--sync-soul",
         action="store_true",
-        help="Overwrite existing config.toml and bots.json.",
+        help="Idempotently inject managed <!-- wxclaw:protocol:* --> block into SOUL.md.",
     )
-    p_init.add_argument(
-        "--config-path",
-        default=None,
-        help="Explicit output path for starter config.toml.",
+    p_init.add_argument("--config-path", default=None, help="Explicit output path for config.toml.")
+    p_init.add_argument("--bots-path", default=None, help="Explicit output path for bots.json.")
+    p_init.add_argument("--state-dir", default=None, help="Explicit runtime state directory.")
+
+    p_bot = sub.add_parser(
+        "bot",
+        help="Manage registered Orca bots (list, add, remove, set-front, sync).",
     )
-    p_init.add_argument(
-        "--state-dir",
-        default=None,
-        help="Explicit state directory for starter bots.json.",
+    p_bot.add_argument("--bots-path", default=None, help="Override bots.json path.")
+    bot_sub = p_bot.add_subparsers(dest="bot_action", required=True)
+
+    p_bot_list = bot_sub.add_parser("list", help="Compare bots.json against live 'orca bot list'.")
+    p_bot_list.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_bot_add = bot_sub.add_parser("add", help="Register or update an Orca bot in bots.json.")
+    p_bot_add.add_argument("slug", help="Short bot slug for --from-bot (e.g. front, assistant, coder).")
+    p_bot_add.add_argument("--orca-name", required=True, help="Orca bot name or target (e.g. my-bot or bot:my-bot).")
+    p_bot_add.add_argument("--display", default="", help="WeChat header display name (defaults to Orca name).")
+    p_bot_add.add_argument("--alias", action="append", default=[], help="Additional alias (repeatable).")
+    p_bot_add.add_argument(
+        "--role",
+        choices=["specialist", "front"],
+        default="specialist",
+        help="Bot role: 'specialist' (auto-header) or 'front' (router/direct entry).",
     )
+    p_bot_add.add_argument("--route", default="", help="Routing responsibility description for front router table.")
+    p_bot_add.add_argument("--soul-path", default="", help="Optional explicit SOUL.md file path.")
+    p_bot_add.add_argument("--sync-soul", action="store_true", help="Update managed SOUL.md protocol block(s).")
+    p_bot_add.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_bot_rm = bot_sub.add_parser("remove", help="Remove a specialist bot from bots.json and clean its SOUL.md markers.")
+    p_bot_rm.add_argument("slug", help="Bot slug to remove (active front bot cannot be removed directly).")
+    p_bot_rm.add_argument("--sync-soul", action="store_true", help="Refresh front bot routing table in SOUL.md.")
+    p_bot_rm.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_bot_front = bot_sub.add_parser("set-front", help="Switch active front bot (demotes old front to specialist).")
+    p_bot_front.add_argument("slug", help="Registered bot slug to promote to front.")
+    p_bot_front.add_argument("--sync-soul", action="store_true", help="Re-sync managed SOUL.md blocks.")
+    p_bot_front.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_bot_sync = bot_sub.add_parser("sync", help="Idempotently update managed SOUL.md blocks for all registered bots.")
+    p_bot_sync.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_login = sub.add_parser(
         "login",
@@ -1109,7 +2204,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_reply = sub.add_parser("reply", help="Reply to a specific inbound WeChat message ID.")
-    p_reply.add_argument("msg_id", help="Inbound message ID recorded in state.json.")
+    p_reply.add_argument("msg_id", help="Inbound message ID recorded in local state.")
     rg = p_reply.add_mutually_exclusive_group()
     rg.add_argument("--text", help="Reply text body.")
     rg.add_argument("--text-file", help="Read reply text body from validated UTF-8 file.")
@@ -1123,7 +2218,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument(
         "--from-bot",
         required=True,
-        help="Required sender bot slug or alias (default: front|assistant|work, or custom bots.json).",
+        help="Required sender bot slug or alias (from bots.json).",
     )
     p_reply.add_argument(
         "--chat-id",
@@ -1133,7 +2228,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument(
         "--task-title",
         default="",
-        help="Short task/topic label (required for auto-header bots such as assistant/work unless --no-header).",
+        help="Short task/topic label (required for specialist bots unless --no-header).",
     )
     p_reply.add_argument(
         "--no-header",
@@ -1156,7 +2251,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument(
         "--from-bot",
         required=True,
-        help="Required sender bot slug or alias (default: front|assistant|work, or custom bots.json).",
+        help="Required sender bot slug or alias (from bots.json).",
     )
     p_send.add_argument(
         "--chat-id",
@@ -1166,7 +2261,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument(
         "--task-title",
         default="",
-        help="Short task/topic label (required for auto-header bots such as assistant/work unless --no-header).",
+        help="Short task/topic label (required for specialist bots unless --no-header).",
     )
     p_send.add_argument(
         "--no-header",
@@ -1189,7 +2284,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlq_replay.add_argument("msg_id", help="Inbound message ID (or <msg_id>.json) to replay.")
 
     p_svc = sub.add_parser("service", help="Manage macOS LaunchAgent io.wxclaw.daemon.plist.")
-    p_svc.add_argument("service_action", choices=["install", "uninstall", "status", "restart"])
+    p_svc.add_argument("service_action", choices=["install", "start", "uninstall", "status", "restart"])
     p_svc.add_argument(
         "--label",
         default=None,
@@ -1200,16 +2295,168 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With 'install': write plist without bootstrapping via launchctl.",
     )
+    p_svc.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=DEFAULT_SOCKET_WAIT_TIMEOUT_SEC,
+        help=f"Seconds to poll for connectable outbox.sock after start/restart (default: {DEFAULT_SOCKET_WAIT_TIMEOUT_SEC}).",
+    )
+    p_svc.add_argument(
+        "--no-wait-socket",
+        action="store_true",
+        help="Return immediately after launchctl without waiting for outbox.sock.",
+    )
+
+    p_approve = sub.add_parser(
+        "approve",
+        help="Propose structured WYSIWYS approval cards, inspect status, or cancel pending approvals.",
+    )
+    app_sub = p_approve.add_subparsers(dest="approve_action", required=True)
+    p_propose = app_sub.add_parser(
+        "propose",
+        help="Propose a sensitive action (sends single card to owner WeChat; awaits strict quote confirm).",
+    )
+    p_propose.add_argument(
+        "--from-bot",
+        required=True,
+        help="Required sender bot slug or alias (from bots.json).",
+    )
+    p_propose.add_argument(
+        "--kind",
+        required=True,
+        choices=["argv", "file_ops", "gmail_send"],
+        help="Structured approval kind.",
+    )
+    p_propose.add_argument("--reply-to", default="", help="Optional inbound WeChat msg_id.")
+    p_propose.add_argument("--chat-id", default="", help="Originating Orca chat ID.")
+    p_propose.add_argument("--task-title", default="", help="Short topic label (<=16 chars).")
+    p_propose.add_argument(
+        "--ttl",
+        type=float,
+        default=DEFAULT_PENDING_TTL_SEC,
+        help=f"Pending approval TTL in seconds (default: {int(DEFAULT_PENDING_TTL_SEC)}).",
+    )
+    p_propose.add_argument("--cwd", default="", help="Working directory for --kind argv.")
+    p_propose.add_argument(
+        "--idempotent",
+        action="store_true",
+        help="Allow up to 3 attempts within the 10-minute execution window (--kind argv).",
+    )
+    p_propose.add_argument("--summary", default="", help="Optional short summary (<=80 chars).")
+    p_propose.add_argument(
+        "--file-op",
+        choices=["trash", "delete", "overwrite"],
+        default="trash",
+        help="File operation mode for --kind file_ops (default: trash).",
+    )
+    p_propose.add_argument("--staging-file", default="", help="Staging file for --file-op overwrite.")
+    p_propose.add_argument(
+        "--large-file-threshold-mb",
+        type=float,
+        default=DEFAULT_LARGE_FILE_THRESHOLD_MB,
+        help=f"Large-file warning threshold in MB (default: {int(DEFAULT_LARGE_FILE_THRESHOLD_MB)}).",
+    )
+    p_propose.add_argument("--draft-id", default="", help="Gmail draft ref (gmail:draft:...).")
+    p_propose.add_argument("--to", action="extend", nargs="+", default=[], help="Recipient email(s).")
+    p_propose.add_argument("--cc", action="extend", nargs="+", default=[], help="CC email(s).")
+    p_propose.add_argument("--subject", default="", help="Email subject.")
+    bg = p_propose.add_mutually_exclusive_group()
+    bg.add_argument("--body-file", default="", help="Path to draft body file to compute SHA-256.")
+    bg.add_argument("--body-sha256", default="", help="64-hex SHA-256 of draft body.")
+    p_propose.add_argument("--body-preview", default="", help="Optional <=120-char body preview.")
+    p_propose.add_argument(
+        "--attachment",
+        action="extend",
+        nargs="+",
+        default=[],
+        help="Attachment filename(s) included in draft.",
+    )
+    p_propose.add_argument("--account", default="", help="Optional Google account email.")
+    p_propose.add_argument("--message-id", default="", help="Optional Gmail message ref (gmail:msg:...).")
+    p_propose.add_argument(
+        "targets",
+        nargs="*",
+        help="Argv tokens (after '--') for --kind argv, or target paths for --kind file_ops.",
+    )
+
+    p_app_status = app_sub.add_parser("status", help="Query read-only in-memory approval status.")
+    p_app_status.add_argument("approval_id", nargs="?", default="", help="Optional APR-XXXX ID.")
+    p_app_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_app_cancel = app_sub.add_parser("cancel", help="Cancel a pending/approved APR-XXXX or all approvals.")
+    p_app_cancel.add_argument("approval_id", nargs="?", default="", help="APR-XXXX ID to cancel.")
+    p_app_cancel.add_argument("--all", action="store_true", help="Cancel all pending/approved entries.")
+    p_app_cancel.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_exec = sub.add_parser(
+        "exec",
+        help="Consume and execute a WeChat-approved APR-XXXX action (accepts ONLY approval_id).",
+    )
+    p_exec.add_argument("approval_id", help="Approved APR-XXXX identifier.")
+
+    p_trash = sub.add_parser(
+        "trash",
+        help="List, restore, or prune 7-day non-Git recycle bin entries.",
+    )
+    tr_sub = p_trash.add_subparsers(dest="trash_action", required=True)
+    p_tr_list = tr_sub.add_parser("list", help="List recycle bin entries.")
+    p_tr_list.add_argument("--json", action="store_true", help="Emit JSON array.")
+    p_tr_restore = tr_sub.add_parser("restore", help="Restore trashed files for an APR-XXXX entry.")
+    p_tr_restore.add_argument("approval_id", help="APR-XXXX identifier to restore.")
+    p_tr_prune = tr_sub.add_parser(
+        "prune",
+        help="Prune expired recycle bin entries (skips >=500MB entries by default).",
+    )
+    p_tr_prune.add_argument(
+        "--days",
+        type=float,
+        default=DEFAULT_TRASH_RETENTION_DAYS,
+        help=f"Retention window in days (default: {DEFAULT_TRASH_RETENTION_DAYS}).",
+    )
+    p_tr_prune.add_argument(
+        "--include-large",
+        action="store_true",
+        help="Also delete expired entries >=500MB (requires owner confirmation).",
+    )
+
+    sub.add_parser(
+        "guard-hook",
+        help="Standalone PreToolUse hard-gate hook (reads JSON from stdin, <40ms desktop fast-path).",
+    )
+
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Run end-to-end health diagnostics (Python/uv, Orca CLI, config, SQLite WAL, secrets, daemon, bots).",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostics.")
+
+    p_uninst = sub.add_parser(
+        "uninstall",
+        help="Cleanly stop LaunchAgent/systemd, strip managed SOUL.md blocks, and optionally purge data.",
+    )
+    p_uninst.add_argument(
+        "--purge-data",
+        action="store_true",
+        help="Also remove stored secrets, ~/.config/wxclaw, and ~/.local/share/wxclaw.",
+    )
+    p_uninst.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt.")
+    p_uninst.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff = sys.argv[1:] if argv is None else list(argv)
+    if eff == ["guard-hook"]:
+        return main_guard_hook()
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff)
 
     if args.cmd == "init":
         return cmd_init(args)
+    if args.cmd == "bot":
+        return cmd_bot(args)
     if args.cmd == "login":
         return cmd_login(args)
     if args.cmd == "set-webhook":
@@ -1228,6 +2475,18 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dlq(args)
     if args.cmd == "service":
         return cmd_service(args)
+    if args.cmd == "approve":
+        return cmd_approve(args)
+    if args.cmd == "exec":
+        return cmd_exec(args)
+    if args.cmd == "trash":
+        return cmd_trash(args)
+    if args.cmd == "guard-hook":
+        return main_guard_hook()
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
+    if args.cmd == "uninstall":
+        return cmd_uninstall(args)
     return 2
 
 
