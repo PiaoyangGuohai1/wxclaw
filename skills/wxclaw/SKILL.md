@@ -6,8 +6,8 @@ description: >-
   approval_event), replying or pushing messages/files to WeChat (wxclaw reply /
   send), checking inbound history (wxclaw inbox), proposing or executing
   WYSIWYS approval cards (wxclaw approve propose / exec), managing registered
-  Orca bots (wxclaw bot list|add|remove|set-front), or diagnosing the bridge
-  (wxclaw doctor).
+  Orca bots (wxclaw bot list|add|remove|set-front), or diagnosing/updating the
+  bridge (wxclaw doctor / wxclaw update).
 ---
 
 # wxclaw — Lean CLI Skill
@@ -19,7 +19,7 @@ description: >-
 1. **Inbound WeChat turn**: Webhook payload or upstream handoff carries `source == "wechat_clawbot"` (`msg_id`, `text`, `attachments`, `quoted`, `quote_routing`) or `approval_event` (`approval_id`, `status`).
 2. **Proactive WeChat push**: Owner asks to push a status, file, or Orca `Needs you` option card to WeChat.
 3. **WYSIWYS approval lifecycle**: A WeChat-originated request needs an irreversible external write, non-Git file removal/overwrite, or system config change.
-4. **Bridge & bot administration**: Inspecting/updating `bots.json` routing, checking `inbox`, or running `wxclaw doctor`.
+4. **Bridge & bot administration**: Inspecting/updating `bots.json` routing, checking `inbox`, running `wxclaw doctor`, or self-updating (`wxclaw update`).
 
 ## Core Commands
 
@@ -51,8 +51,10 @@ wxclaw bot add <slug> --orca-name <orca-bot> --display "<Name>" --route "<Scope>
 wxclaw bot set-front <slug> --sync-soul
 wxclaw bot remove <slug> --sync-soul
 
-# 7. End-to-end health diagnostics (Python, config, SQLite WAL, Keychain/secrets, LaunchAgent, outbox.sock, bots)
+# 7. Health diagnostics & safe self-update (preserves ~/.config/wxclaw and ~/.local/share/wxclaw)
 wxclaw doctor [--json]
+wxclaw update --check [--json]
+wxclaw update [--ref <tag|branch>] [--no-post] [--json]
 ```
 
 ## Security & Operational Red Lines

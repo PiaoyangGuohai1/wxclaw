@@ -98,6 +98,13 @@ from wxclaw.state import (
     acquire_daemon_lock,
     sanitize_filename,
 )
+from wxclaw.updater import (
+    HttpJsonFetcher,
+    SubprocessRunner as UpdaterSubprocessRunner,
+    WhichFn,
+    default_http_json_fetcher,
+    run_update,
+)
 
 MAX_QR_REFRESH = 3
 
@@ -1893,6 +1900,105 @@ def cmd_doctor(
     return 1 if has_fail else 0
 
 
+def cmd_update(
+    args: argparse.Namespace,
+    *,
+    source_root: Path | None = None,
+    plist_path: Path | None = None,
+    home: Path | None = None,
+    http_fetcher: HttpJsonFetcher = default_http_json_fetcher,
+    which_fn: WhichFn = shutil.which,
+    orca_detector: Callable[[], str | None] | None = None,
+    runner: UpdaterSubprocessRunner = subprocess.run,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    emit_json = bool(getattr(args, "json", False))
+    res = run_update(
+        check_only=bool(getattr(args, "check", False)),
+        ref=getattr(args, "ref", None),
+        no_post=bool(getattr(args, "no_post", False)),
+        source_root=source_root,
+        config_path=getattr(args, "config", None),
+        state_path=getattr(args, "state_path", None),
+        plist_path=plist_path,
+        home=home,
+        http_fetcher=http_fetcher,
+        which_fn=which_fn,
+        orca_detector=orca_detector,
+        runner=runner,
+    )
+
+    if emit_json:
+        out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if not res.get("ok"):
+        err.write(f"update failed: {res.get('error', 'unknown error')}\n")
+        return 1
+
+    if res.get("mode") == "check":
+        loc_sha = f" ({res['local_commit'][:7]})" if res.get("local_commit") else ""
+        out.write(
+            f"Installed: v{res.get('installed_version')}{loc_sha} [{res.get('install_mode')}]\n"
+        )
+        if res.get("remote_source") == "release":
+            out.write(f"Latest release: {res.get('latest_tag')} ({res.get('html_url')})\n")
+        else:
+            headline = (
+                f" — {res['latest_commit_summary']}"
+                if res.get("latest_commit_summary")
+                else ""
+            )
+            out.write(
+                f"Latest commit ({res.get('ref', 'main')}): {res.get('latest_commit_short')}{headline}\n"
+            )
+        if res.get("update_available"):
+            out.write("Update available! Run 'wxclaw update' to upgrade.\n")
+        else:
+            out.write("wxclaw is up to date.\n")
+        return 0
+
+    if res.get("fetched"):
+        out.write(f"{res.get('guidance', '')}\n")
+        return 0
+
+    if res.get("install_mode") == "editable_git":
+        b_sha = (res.get("before_commit") or "")[:7] or "?"
+        a_sha = (res.get("after_commit") or "")[:7] or "?"
+        if res.get("already_up_to_date"):
+            out.write(
+                f"Editable git checkout already up to date at {a_sha} (v{res.get('after_version')}).\n"
+            )
+        else:
+            out.write(
+                f"Updated editable git checkout: {b_sha} -> {a_sha} (v{res.get('after_version')}).\n"
+            )
+    else:
+        out.write(f"Updated packaged wxclaw via uv: {res.get('install_spec')}\n")
+
+    post = res.get("post_update") or {}
+    if not post.get("skipped"):
+        svc = post.get("service_restart") or {}
+        if svc.get("attempted"):
+            out.write(
+                f"Service restarted ({svc.get('label')}, outbox_socket_ready={svc.get('outbox_socket_ready')}).\n"
+            )
+        else:
+            out.write("LaunchAgent plist not installed; skipped service restart.\n")
+
+        doc = post.get("doctor") or {}
+        if doc.get("ran"):
+            out.write(f"Doctor summary: {doc.get('summary')}\n")
+
+        if post.get("orca_cli_detected") and post.get("orca_plugin_hint"):
+            out.write(
+                f"Orca CLI detected — to update the Orca plugin, run: {post['orca_plugin_hint']}\n"
+            )
+
+    return 0
+
+
 def cmd_uninstall(
     args: argparse.Namespace,
     *,
@@ -2430,6 +2536,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostics.")
 
+    p_upd = sub.add_parser(
+        "update",
+        help="Check for updates or self-update wxclaw (preserves ~/.config/wxclaw and ~/.local/share/wxclaw).",
+    )
+    p_upd.add_argument(
+        "--check",
+        action="store_true",
+        help="Query GitHub for the latest release/commit without modifying anything.",
+    )
+    p_upd.add_argument(
+        "--ref",
+        default=None,
+        metavar="<tag|branch>",
+        help="Target Git tag or branch (e.g. v0.2.0 or main).",
+    )
+    p_upd.add_argument(
+        "--no-post",
+        action="store_true",
+        help="Skip post-update LaunchAgent restart, doctor summary check, and Orca plugin hint.",
+    )
+    p_upd.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+
     p_uninst = sub.add_parser(
         "uninstall",
         help="Cleanly stop LaunchAgent/systemd, strip managed SOUL.md blocks, and optionally purge data.",
@@ -2485,6 +2613,8 @@ def main(argv: list[str] | None = None) -> int:
         return main_guard_hook()
     if args.cmd == "doctor":
         return cmd_doctor(args)
+    if args.cmd == "update":
+        return cmd_update(args)
     if args.cmd == "uninstall":
         return cmd_uninstall(args)
     return 2

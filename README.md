@@ -136,8 +136,10 @@ wxclaw bot remove analyst --sync-soul
 # Idempotently re-sync <!-- wxclaw:protocol:start --> ... <!-- wxclaw:protocol:end --> across all bots
 wxclaw bot sync
 
-# Health check & runtime inspection
+# Health check, self-update & runtime inspection
 wxclaw doctor [--json]
+wxclaw update --check [--json]
+wxclaw update [--ref <tag|branch>] [--no-post] [--json]
 wxclaw status [--json]
 wxclaw inbox --limit 20 [--json]
 wxclaw dlq list | wxclaw dlq replay <msg_id>
@@ -207,6 +209,26 @@ Or **`~/.gemini/config/hooks.json`** (Antigravity):
     ]
   }
 }
+```
+
+---
+
+## One-Command Self-Update (`wxclaw update`)
+
+`wxclaw update` upgrades code in place while strictly preserving `~/.config/wxclaw/` and `~/.local/share/wxclaw/`. It auto-detects how `wxclaw` was installed:
+- **Packaged install (`uv tool`)**: runs `uv tool install --force git+https://github.com/PiaoyangGuohai1/wxclaw[@ref]` (with `pipx`/`pip` fallback guidance if `uv` is not installed).
+- **Editable Git checkout**: fails closed if `git status --porcelain` has uncommitted changes; otherwise runs `git pull --ff-only` (or `git fetch --tags origin` with manual checkout guidance when `--ref` is specified).
+- **Post-update checks** (skip with `--no-post`): restarts the LaunchAgent via `wxclaw service restart` (polling until `outbox.sock` is ready) if installed, runs a `wxclaw doctor` summary check, and prints an `orca plugin update` hint when Orca CLI is present.
+
+```sh
+# Check GitHub releases/commits without modifying anything:
+wxclaw update --check
+wxclaw update --check --json
+
+# Upgrade CLI, restart LaunchAgent (if installed), and verify bridge health:
+wxclaw update
+wxclaw update --ref v0.2.0
+wxclaw update --no-post --json
 ```
 
 ---

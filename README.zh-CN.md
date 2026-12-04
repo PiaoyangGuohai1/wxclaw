@@ -134,8 +134,10 @@ wxclaw bot remove analyst --sync-soul
 # 幂等刷新所有已注册 Bot 的 <!-- wxclaw:protocol:start --> ... <!-- wxclaw:protocol:end --> 区块
 wxclaw bot sync
 
-# 诊断与运行态排查
+# 诊断、一键升级与运行态排查
 wxclaw doctor [--json]
+wxclaw update --check [--json]
+wxclaw update [--ref <tag|branch>] [--no-post] [--json]
 wxclaw status [--json]
 wxclaw inbox --limit 20 [--json]
 wxclaw dlq list | wxclaw dlq replay <msg_id>
@@ -205,6 +207,26 @@ wxclaw exec APR-7F3A
     ]
   }
 }
+```
+
+---
+
+## 一键平滑升级（`wxclaw update`）
+
+`wxclaw update` 自动识别安装方式完成原地升级，全程**绝不改动** `~/.config/wxclaw/` 与 `~/.local/share/wxclaw/`：
+- **`uv tool` 安装模式**：执行 `uv tool install --force git+https://github.com/PiaoyangGuohai1/wxclaw[@ref]`（未装 `uv` 时给出 `pipx`/`pip` 手动升级命令）。
+- **可编辑 Git 仓库模式**：若 `git status --porcelain` 非空则直接拒绝覆盖未提交修改（Fail-Closed）；工作区干净时执行 `git pull --ff-only`（传入 `--ref` 时执行 `git fetch --tags origin` 并打印切换指引）。
+- **升级后自动收尾**（传 `--no-post` 可跳过）：若已安装 LaunchAgent 则调用 `wxclaw service restart`（自动轮询等待 `outbox.sock` 就绪），运行 `wxclaw doctor` 汇总自检，并在检测到 Orca CLI 时提示更新插件（`orca plugin update PiaoyangGuohai1.wxclaw`）。
+
+```sh
+# 仅查询 GitHub 最新 Release / main 提交并对比本地版本（只读不改文件）：
+wxclaw update --check
+wxclaw update --check --json
+
+# 一键升级并自动重启守护进程与健康自检：
+wxclaw update
+wxclaw update --ref v0.2.0
+wxclaw update --no-post --json
 ```
 
 ---
