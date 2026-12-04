@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -506,9 +507,13 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
     )
     assert agy_allow == {"decision": "allow"}
 
-    # 5. Subprocess CLI `wxclaw.entrypoint guard-hook` desktop fast-path (<40ms warm)
+    # 5. Fast-path latency: in-process (<10ms) and subprocess CLI (`wxclaw.entrypoint guard-hook`)
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}})
-    clean_env = {k: v for k, v in dict(**{"PATH": "/usr/bin:/bin"}).items()}
+    inproc_t0 = time.perf_counter()
+    assert run_guard_hook_io(payload, env={}, cwd=str(work_dir), home=fake_home) == ""
+    assert (time.perf_counter() - inproc_t0) * 1000.0 < 10.0
+
+    clean_env = {"PATH": "/usr/bin:/bin"}
     cmd = [sys.executable, "-m", "wxclaw.entrypoint", "guard-hook"]
     # Warm-up run
     subprocess.run(cmd, input=payload, text=True, capture_output=True, env=clean_env, check=True)
@@ -518,4 +523,6 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
         proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, env=clean_env, check=True)
         timings_ms.append((time.perf_counter() - s_t0) * 1000.0)
         assert proc.stdout == ""
-    assert min(timings_ms) < 40.0
+    # Shared GitHub Actions macOS VMs have ~90-150ms Python startup overhead vs ~30ms locally.
+    budget_ms = 500.0 if os.environ.get("CI") else 60.0
+    assert min(timings_ms) < budget_ms
