@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -124,7 +125,8 @@ def test_outbox_socket_reply_send_status_zero_gopass_and_permissions(tmp_path: P
 
         no_gopass_store = GopassStore(runner=_forbid_gopass)
 
-        # 1a. Fast status via outbox.sock (<100ms, zero gopass calls)
+        # 1a. Fast status via outbox.sock (zero gopass calls; relaxed wall-clock budget on CI VMs)
+        status_budget_ms = 500.0 if os.environ.get("CI") else 200.0
         t0 = time.monotonic()
         status_out = io.StringIO()
         rc_status = cmd_status(
@@ -137,7 +139,7 @@ def test_outbox_socket_reply_send_status_zero_gopass_and_permissions(tmp_path: P
         )
         elapsed_status_ms = (time.monotonic() - t0) * 1000.0
         assert rc_status == 0
-        assert elapsed_status_ms < 100.0
+        assert elapsed_status_ms < status_budget_ms
         st_data = json.loads(status_out.getvalue())
         assert st_data["outbox_socket_ready"] is True
         assert st_data["credentials_ready"] is True

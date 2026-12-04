@@ -26,7 +26,30 @@ from wxclaw.config import (
 )
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
-FALLBACK_GOPASS_BIN = "/opt/homebrew/bin/gopass"
+FALLBACK_GOPASS_BINS: tuple[str, ...] = (
+    "/opt/homebrew/bin/gopass",
+    "/usr/local/bin/gopass",
+    "/usr/bin/gopass",
+)
+FALLBACK_GOPASS_BIN = FALLBACK_GOPASS_BINS[0]
+
+
+def resolve_gopass_bin(
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    fallback_bins: Iterable[str] = FALLBACK_GOPASS_BINS,
+    is_exe_fn: Callable[[str], bool] | None = None,
+) -> str:
+    """Resolve `gopass` via `PATH` first, then standard macOS/Linux fallback paths."""
+    found = which_fn("gopass")
+    if found:
+        return found
+    check_exe = is_exe_fn or (lambda p: os.path.isfile(p) and os.access(p, os.X_OK))
+    candidates = tuple(fallback_bins)
+    for candidate in candidates:
+        if check_exe(candidate):
+            return candidate
+    return candidates[0] if candidates else FALLBACK_GOPASS_BIN
 
 ACCOUNT_CREDENTIALS = "credentials-json"
 ACCOUNT_WEBHOOK = "orca-webhook-url"
@@ -548,13 +571,17 @@ class GopassStore(_BaseSecretStore):
         gopass_bin: str | None = None,
         prefix: str = DEFAULT_GOPASS_PREFIX,
         which_fn: Callable[[str], str | None] = shutil.which,
+        is_exe_fn: Callable[[str], bool] | None = None,
         runner: SubprocessRunner = subprocess.run,
     ) -> None:
         clean_prefix = (prefix or DEFAULT_GOPASS_PREFIX).strip().strip("/")
         if not clean_prefix:
             raise SecretStoreError("gopass prefix must be non-empty")
         self.prefix = clean_prefix
-        self.gopass_bin = gopass_bin or which_fn("gopass") or FALLBACK_GOPASS_BIN
+        self.gopass_bin = gopass_bin or resolve_gopass_bin(
+            which_fn=which_fn,
+            is_exe_fn=is_exe_fn,
+        )
         self._runner = runner
 
     def _entry_for_slot(self, slot: str) -> str:
@@ -793,6 +820,11 @@ def create_secret_store(
         if plat == "darwin":
             return KeychainStore(service=cfg.keychain_service, runner=runner)
         gopass_path = which_fn("gopass")
+        if not gopass_path and which_fn is shutil.which:
+            for candidate in FALLBACK_GOPASS_BINS:
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    gopass_path = candidate
+                    break
         if gopass_path:
             return GopassStore(
                 gopass_bin=gopass_path,

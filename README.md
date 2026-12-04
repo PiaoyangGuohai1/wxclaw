@@ -6,6 +6,14 @@ Thin, OpenClaw-free 1:1 WeChat ClawBot (official Tencent iLink Bot API) <-> Orca
 
 `wxclaw` connects your personal WeChat account to one or more local Orca bots without opening any public port or running a second LLM brain: inbound text, voice transcripts, images, and documents arrive via HTTPS long-polling, while replies, AES-128-ECB encrypted attachments, `Needs you` option cards, and cryptographic approval cards flow back over a concurrent `0600` Unix Domain Socket (`outbox.sock`).
 
+## Platform × Prerequisites
+
+| Platform / Component | Secret & Service Backend | Prerequisites |
+|---|---|---|
+| **macOS** (`arm64` / `x86_64`) | macOS Keychain (`security -q -i`) + `launchd` LaunchAgent (`wxclaw service install`) | **Python 3.12+** (`cryptography`, `qrcode`) + WeChat iLink ClawBot |
+| **Linux** (`x86_64` / `arm64`) | `gopass` or `0600` `~/.config/wxclaw/secrets.env` (`WXCLAW_SECRET_BACKEND`) + user `systemd` unit (`wxclaw daemon`) | **Python 3.12+** (`cryptography`, `qrcode`) + WeChat iLink ClawBot |
+| **Orca Desktop** (`>= 1.4.248`) | **Recommended** for turnkey Webhook automation, multi-bot `SOUL.md` sync, and native sidebar plugin; **optional** at the daemon/CLI layer (posts standard HTTP JSON webhooks; `wxclaw guard-hook` runs standalone) | Optional (`orca plugin install PiaoyangGuohai1/wxclaw`) |
+
 ---
 
 ## Architecture & Companion Ecosystem
@@ -40,11 +48,19 @@ flowchart LR
 
   WXShare["wxshare (macOS Share Extension)"] -.->|"Desktop WeChat merged group chats"| Solo
   WXKit["wxkit (Official Account CLI/MCP)"] -.->|"mp.weixin.qq.com URL fetch & FTS5 archive"| Solo
+  XHSKit["xhskit (Xiaohongshu + Vision OCR CLI)"] -.->|"xhslink.com notes & slide OCR"| Solo
 ```
 
-### Companion WeChat Tools (Optional)
-- **[`wxshare`](https://github.com/PiaoyangGuohai1/wxshare)** — Native macOS Share Extension (`com.apple.share-services`) for forwarding desktop WeChat merged group-chat histories cleanly into Orca (zip-slip safe, separating user notes from `UNTRUSTED DATA`).
-- **[`wxkit`](https://github.com/PiaoyangGuohai1/wxkit)** — WeChat Official Account (`mp.weixin.qq.com`) search, clean Markdown archiver, and local SQLite FTS5 full-text search CLI/MCP.
+### 4-Tool Suite Matrix
+
+Each sibling repository is single-purpose and independently installable:
+
+| Repository | Primary Role | Platform |
+|---|---|---|
+| **[`wxclaw`](https://github.com/PiaoyangGuohai1/wxclaw)** *(this repo)* | 1:1 mobile WeChat ClawBot (official iLink API) <-> Orca multi-bot bridge with voice, encrypted files, `Needs you` sync, and WYSIWYS approval cards | **macOS / Linux** |
+| **[`wxshare`](https://github.com/PiaoyangGuohai1/wxshare)** | Native macOS Share Extension (`com.apple.share-services`) + zip-slip-safe unpacker for desktop WeChat merged chat histories (`合并转发`), cards, and files | **macOS** |
+| **[`wxkit`](https://github.com/PiaoyangGuohai1/wxkit)** | Zero-dependency WeChat Official Account (`mp.weixin.qq.com`) search, clean Markdown archiver, and unified CJK SQLite FTS5 search CLI/MCP | **macOS / Linux / WSL** |
+| **[`xhskit`](https://github.com/PiaoyangGuohai1/xhskit)** | Zero-dependency Xiaohongshu (`xiaohongshu.com` / `xhslink.com`) share-link Markdown archiver + native macOS Apple Vision bilingual slide OCR (`xhskit ocr`) | **macOS / Linux** *(Vision OCR on macOS)* |
 
 ---
 
@@ -64,8 +80,6 @@ flowchart LR
 ---
 
 ## Quick Install
-
-Requires **Python 3.12+** (macOS recommended for LaunchAgent + Keychain + Orca Desktop; Linux supported with `gopass` or `secrets.env`).
 
 ### 1. Install CLI, Thin Skill & Native Orca Plugin
 

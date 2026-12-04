@@ -6,6 +6,14 @@
 
 `wxclaw` 让个人微信成为本机 Orca 智能体团队的低延迟移动端入口，无需公网 IP、内网穿透或额外部署第二套大模型：入站文字、语音转写、图片与文档经官方 HTTPS 长轮询直达本机，出站回复、AES-128-ECB 加密附件、`Needs you` 双端决策卡与审批卡经 `0600` 并发 Unix 套接字（`outbox.sock`）秒级回传。
 
+## 平台与前置依赖矩阵
+
+| 平台 / 组件 | 凭据后端与常驻方式 | 前置条件 |
+|---|---|---|
+| **macOS**（`arm64` / `x86_64`） | macOS Keychain（`security -q -i`）+ `launchd` LaunchAgent（`wxclaw service install`） | **Python 3.12+**（`cryptography`、`qrcode`）+ 微信 iLink ClawBot |
+| **Linux**（`x86_64` / `arm64`） | `gopass` 或 `0600` `~/.config/wxclaw/secrets.env`（`WXCLAW_SECRET_BACKEND`）+ 用户态 `systemd` 服务（`wxclaw daemon`） | **Python 3.12+**（`cryptography`、`qrcode`）+ 微信 iLink ClawBot |
+| **Orca 桌面端**（`>= 1.4.248`） | **推荐搭配**以获得开箱即用的 Webhook 自动化、多 Bot `SOUL.md` 同步与原生侧栏插件；在守护进程/CLI 层为**可选项**（支持向任意接收端投递标准 HTTP JSON Webhook，且 `wxclaw guard-hook` 可独立运行） | 按需选装（`orca plugin install PiaoyangGuohai1/wxclaw`） |
+
 ---
 
 ## 整体架构与配套生态
@@ -40,11 +48,19 @@ flowchart LR
 
   WXShare["wxshare (macOS 分享扩展)"] -.->|"桌面微信群聊合并转发补位"| Solo
   WXKit["wxkit (公众号检索与归档 CLI/MCP)"] -.->|"mp.weixin.qq.com 链接抓取与 FTS5 检索"| Solo
+  XHSKit["xhskit (小红书归档与 Vision OCR)"] -.->|"xhslink.com 图文归档与长图 OCR"| Solo
 ```
 
-### 微信生态配套工具（按需选配）
-- **[`wxshare`](https://github.com/PiaoyangGuohai1/wxshare)** — macOS 原生系统分享扩展（`com.apple.share-services`），补位桌面端微信群聊「合并转发」卡片解包与防注入投递（严格分离主人附言与 `UNTRUSTED DATA`）。
-- **[`wxkit`](https://github.com/PiaoyangGuohai1/wxkit)** — 微信公众号（`mp.weixin.qq.com`）全网检索、干净 Markdown 自动归档与本地 SQLite FTS5 全文检索工具（CLI + MCP）。
+### 四仓配套工具矩阵
+
+套件内 4 个同源仓库职责单一、互不强耦合，可按需独立安装：
+
+| 仓库 | 核心职责 | 支持平台 |
+|---|---|---|
+| **[`wxclaw`](https://github.com/PiaoyangGuohai1/wxclaw)** *(本仓)* | 1:1 手机微信 ClawBot（官方 iLink API）<-> Orca 多 Bot 桥接，支持语音、加密附件、`Needs you` 双端同步与 WYSIWYS 审批卡 | **macOS / Linux** |
+| **[`wxshare`](https://github.com/PiaoyangGuohai1/wxshare)** | macOS 原生系统分享扩展（`com.apple.share-services`）+ 防 Zip Slip 解包 CLI，承接桌面微信群聊「合并转发」、卡片与文件 | **macOS** |
+| **[`wxkit`](https://github.com/PiaoyangGuohai1/wxkit)** | 零第三方依赖微信公众号（`mp.weixin.qq.com`）全网检索、干净 Markdown 归档与本地中英文 SQLite FTS5 检索引擎（CLI + MCP） | **macOS / Linux / WSL** |
+| **[`xhskit`](https://github.com/PiaoyangGuohai1/xhskit)** | 零第三方依赖小红书（`xiaohongshu.com` / `xhslink.com`）图文笔记归档 + macOS 原生 Apple Vision 双语长图 OCR（`xhskit ocr`） | **macOS / Linux** *(Vision OCR 限 macOS)* |
 
 ---
 
@@ -62,8 +78,6 @@ flowchart LR
 ---
 
 ## 快速安装与接入
-
-环境要求：**Python 3.12+**（推荐 macOS 配合 LaunchAgent + Keychain + Orca 桌面端；Linux 支持 `gopass` 或 `secrets.env`）。
 
 ### 1. 安装 CLI、轻量 Skill 与原生 Orca 插件
 

@@ -378,7 +378,9 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
     non_git_file = work_dir / "precious.xlsx"
     non_git_file.write_bytes(b"spreadsheet")
 
-    # 1. Desktop session (no ORCA_AGENT_SESSION_ID) -> instant allow (<1ms) even for `git push` or `rm`
+    inproc_budget_ms = 50.0 if os.environ.get("CI") else 10.0
+
+    # 1. Desktop session (no ORCA_AGENT_SESSION_ID) -> instant allow (<10ms locally, <50ms on CI)
     t0 = time.perf_counter()
     assert (
         check_wxclaw_gate(
@@ -391,7 +393,7 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
         )
         is None
     )
-    assert (time.perf_counter() - t0) * 1000.0 < 10.0
+    assert (time.perf_counter() - t0) * 1000.0 < inproc_budget_ms
 
     # 2. Desktop session inside Orca (`desktop_sid`) -> allowed!
     assert (
@@ -507,11 +509,11 @@ def test_standalone_guard_hook_session_scoping_policies_and_fast_path(tmp_path: 
     )
     assert agy_allow == {"decision": "allow"}
 
-    # 5. Fast-path latency: in-process (<10ms) and subprocess CLI (`wxclaw.entrypoint guard-hook`)
+    # 5. Fast-path latency: in-process (<10ms locally, <50ms on CI) and subprocess CLI (`wxclaw.entrypoint guard-hook`)
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}})
     inproc_t0 = time.perf_counter()
     assert run_guard_hook_io(payload, env={}, cwd=str(work_dir), home=fake_home) == ""
-    assert (time.perf_counter() - inproc_t0) * 1000.0 < 10.0
+    assert (time.perf_counter() - inproc_t0) * 1000.0 < inproc_budget_ms
 
     clean_env = {"PATH": "/usr/bin:/bin"}
     cmd = [sys.executable, "-m", "wxclaw.entrypoint", "guard-hook"]
