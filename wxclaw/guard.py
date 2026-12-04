@@ -1916,6 +1916,12 @@ def _check_wxclaw_segment(rest: list[str]) -> str | None:
             return None
         return _deny_argv_msg(f"wxclaw dlq {act}".strip())
 
+    if sub == "session":
+        act = next((x for x in sub_args if not x.startswith("-")), "")
+        if act in {"list", "reset"} or any(x in {"--help", "-h"} for x in sub_args):
+            return None
+        return _deny_argv_msg(f"wxclaw session {act}".strip())
+
     if sub == "trash":
         act = next((x for x in sub_args if not x.startswith("-")), "")
         if act in {"list", "restore"} or any(x in {"--help", "-h"} for x in sub_args):

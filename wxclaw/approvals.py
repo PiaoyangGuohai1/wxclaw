@@ -55,6 +55,10 @@ CARD_FIXED_FOOTER = (
 )
 
 DEFAULT_ORCA_BIN = Path("/Applications/Orca.app/Contents/Resources/bin/orca")
+ORCA_GMAIL_UNAVAILABLE_MSG = (
+    "gmail_send is an optional Orca extension and requires the 'orca' CLI, "
+    "which is not installed or reachable on PATH (file_ops and argv work standalone without Orca)."
+)
 
 
 class ApprovalError(RuntimeError):
@@ -270,7 +274,7 @@ def default_draft_verifier(
 
     binary = orca_bin or resolve_orca_binary()
     if not binary:
-        return True, "orca_cli_unavailable_unverified"
+        return False, ORCA_GMAIL_UNAVAILABLE_MSG
 
     cmd = [binary, "gmail", "search", "in:drafts", "--json"]
     if account:
@@ -609,6 +613,7 @@ class ApprovalManager:
         trash_root: Path = DEFAULT_TRASH_ROOT,
         protected_state_dir: Path | None = None,
         draft_verifier: DraftVerifier | None = default_draft_verifier,
+        orca_resolver: Callable[[], str | None] = resolve_orca_binary,
         time_fn: Callable[[], float] = time.time,
         grant_window_sec: float = DEFAULT_GRANT_WINDOW_SEC,
     ) -> None:
@@ -620,6 +625,7 @@ class ApprovalManager:
             else self.audit_path.parent
         )
         self.draft_verifier = draft_verifier
+        self.orca_resolver = orca_resolver
         self._time_fn = time_fn
         self.grant_window_sec = max(1.0, float(grant_window_sec))
         self._lock = threading.RLock()
@@ -703,6 +709,11 @@ class ApprovalManager:
             )
 
         if kind == "gmail_send":
+            if self.draft_verifier is default_draft_verifier and not self.orca_resolver():
+                raise ApprovalError(
+                    ORCA_GMAIL_UNAVAILABLE_MSG,
+                    error_kind="orca_unavailable",
+                )
             draft_id = str(raw_spec.get("draft_id") or "").strip()
             if not draft_id.startswith("gmail:draft:") or any(ch.isspace() for ch in draft_id):
                 raise ApprovalError(

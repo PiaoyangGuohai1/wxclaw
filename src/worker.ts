@@ -113,7 +113,11 @@ async function probeCliSnapshot(runDoctor: boolean): Promise<WxclawSnapshot> {
     .map((c) => {
       const rawStatus = String(c.status || 'warn')
       const status: 'ok' | 'warn' | 'fail' =
-        rawStatus === 'ok' || rawStatus === 'fail' ? rawStatus : 'warn'
+        rawStatus === 'ok' || rawStatus === 'skip' || rawStatus === 'info'
+          ? 'ok'
+          : rawStatus === 'fail'
+            ? 'fail'
+            : 'warn'
       return {
         name: String(c.name || ''),
         status,

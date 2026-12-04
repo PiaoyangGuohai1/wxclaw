@@ -19,11 +19,18 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from wxclaw.adapters import (
+    CommandAdapter,
+    InboxAdapter,
+    SubprocessRunnerFn,
+    WebhookAdapter,
+)
 from wxclaw.approvals import (
     APPROVAL_ID_RE,
     DEFAULT_LARGE_FILE_THRESHOLD_MB,
     DEFAULT_PENDING_TTL_SEC,
     DEFAULT_TRASH_RETENTION_DAYS,
+    ORCA_GMAIL_UNAVAILABLE_MSG,
     ApprovalError,
     _resolve_target_path_preserve_leaf_symlink,
     execute_file_ops,
@@ -246,8 +253,19 @@ def cmd_init(
     front_display = str(getattr(args, "front_display", "") or "").strip()
     front_soul_path = str(getattr(args, "front_soul_path", "") or "").strip()
     raw_mode = getattr(args, "mode", None)
+    raw_backend = getattr(args, "backend", None)
+    raw_preset = str(getattr(args, "preset", "") or "").strip().lower()
+    raw_cmd_cwd = str(getattr(args, "command_cwd", "") or "").strip()
 
-    if interactive and not front_orca_name:
+    eff_backend = (
+        str(raw_backend).strip().lower()
+        if raw_backend
+        else ("command" if raw_preset else "webhook")
+    )
+    eff_preset = raw_preset or ("claude" if eff_backend == "command" else "")
+    is_standalone = eff_backend in {"command", "inbox"} and not front_orca_name
+
+    if interactive and not front_orca_name and eff_backend == "webhook":
         discover = orca_bots_Discoverer or query_live_orca_bots
         orca_ok, live_bots = discover()
         unique_ids: list[str] = []
@@ -269,15 +287,23 @@ def cmd_init(
             if choice:
                 front_orca_name = choice
 
-    eff_mode = str(raw_mode) if raw_mode in {"single", "multi"} else ("single" if front_orca_name else "multi")
+    eff_mode = (
+        str(raw_mode)
+        if raw_mode in {"single", "multi"}
+        else ("single" if (front_orca_name or is_standalone) else "multi")
+    )
+    eff_front_display = front_display or (
+        eff_preset.capitalize() if (is_standalone and eff_preset) else ""
+    )
 
     try:
         bots_content = render_starter_bots_json(
             front_orca_name=front_orca_name,
             front_slug=front_slug,
-            front_display=front_display,
+            front_display=eff_front_display,
             front_soul_path=front_soul_path,
             mode=eff_mode,
+            standalone=is_standalone,
         )
     except BotLifecycleError as exc:
         err.write(f"init error: {exc}\n")
@@ -287,7 +313,14 @@ def cmd_init(
         if target_cfg_path.exists() and not force:
             out.write(f"Skipped existing config: {target_cfg_path} (pass --force to overwrite)\n")
         else:
-            _atomic_write_chmod_600(target_cfg_path, render_starter_config_toml())
+            _atomic_write_chmod_600(
+                target_cfg_path,
+                render_starter_config_toml(
+                    backend=eff_backend,
+                    preset=eff_preset,
+                    command_cwd=raw_cmd_cwd,
+                ),
+            )
             out.write(f"Wrote starter config: {target_cfg_path}\n")
 
         if target_bots_path.exists() and not force:
@@ -312,13 +345,29 @@ def cmd_init(
         err.write(f"init error: {redact_text(str(exc))}\n")
         return 1
 
-    out.write(
-        "\nNext steps:\n"
-        f"  1. Review or manage bots with: wxclaw bot list  (config: {target_cfg_path}, bots: {target_bots_path})\n"
-        "  2. Bind your personal WeChat ClawBot: wxclaw login\n"
-        "  3. Save your Orca front-desk webhook URL: wxclaw set-webhook\n"
-        "  4. Start the background daemon: wxclaw service install && wxclaw doctor\n"
-    )
+    if eff_backend == "webhook":
+        out.write(
+            "\nNext steps:\n"
+            f"  1. Review or manage bots with: wxclaw bot list  (config: {target_cfg_path}, bots: {target_bots_path})\n"
+            "  2. Bind your personal WeChat ClawBot: wxclaw login\n"
+            "  3. Save your Orca front-desk webhook URL: wxclaw set-webhook\n"
+            "  4. Start the background daemon: wxclaw service install && wxclaw doctor\n"
+        )
+    elif eff_backend == "command":
+        out.write(
+            "\nNext steps:\n"
+            f"  1. Review config ({target_cfg_path}, preset={eff_preset!r}) and profiles ({target_bots_path})\n"
+            "  2. Bind your personal WeChat ClawBot: wxclaw login\n"
+            "  3. Start the background daemon: wxclaw service install && wxclaw doctor\n"
+        )
+    else:
+        out.write(
+            "\nNext steps:\n"
+            f"  1. Review config ({target_cfg_path}, backend='inbox') and profiles ({target_bots_path})\n"
+            "  2. Bind your personal WeChat ClawBot: wxclaw login\n"
+            "  3. Start the background daemon: wxclaw service install && wxclaw doctor\n"
+            "  4. Pull queued messages anytime via: wxclaw inbox --status queued --json\n"
+        )
     return 0
 
 
@@ -360,7 +409,9 @@ def cmd_bot(
         for slug, prof in registry.items():
             oname = prof.orca_name
             live = live_bots.get(oname.lower()) if orca_ok and oname else None
-            if not orca_ok:
+            if not oname:
+                orca_status = "standalone"
+            elif not orca_ok:
                 orca_status = "orca_unavailable"
             elif live is not None:
                 orca_status = "paused" if live.get("paused") else "present"
@@ -646,7 +697,13 @@ def cmd_set_webhook(
         return 1
 
     target = getattr(args, "target", "default") or "default"
-    prompt_label = "Orca Webhook URL" if target == "default" else "Orca Work Webhook URL"
+    labels = {
+        "default": "Orca Webhook URL",
+        "work": "Orca Work Webhook URL",
+        "auth-token": "Webhook Auth Token",
+        "hmac-secret": "Webhook HMAC Secret",
+    }
+    prompt_label = labels.get(target, "Webhook Secret")
     if target == "work":
         err.write(
             "Note: --target work is deprecated; wxclaw daemon routes all inbound messages "
@@ -673,7 +730,12 @@ def cmd_set_webhook(
         else:
             raw_url = stdin.read()
 
-        entry = store.save_webhook_url(raw_url, target=target)
+        if target == "auth-token":
+            entry = store.save_webhook_auth_token(raw_url)
+        elif target == "hmac-secret":
+            entry = store.save_webhook_hmac_secret(raw_url)
+        else:
+            entry = store.save_webhook_url(raw_url, target=target)
         out.write(f"Saved {prompt_label} via {store.backend_name} ({entry}).\n")
         return 0
     except SecretStoreError as exc:
@@ -689,6 +751,7 @@ def cmd_daemon(
     inbox_root: Path | None = None,
     client_factory: Callable[[Credentials], ILinkClient] | None = None,
     webhook_transport: Any = None,
+    command_runner: SubprocessRunnerFn | None = None,
     session_expired_notifier: Callable[[], None] | None = None,
     err: Any = sys.stderr,
 ) -> int:
@@ -702,11 +765,21 @@ def cmd_daemon(
     s_store = _resolve_state_store(args, cfg, state_store)
     eff_inbox = inbox_root if inbox_root is not None else cfg.inbox_dir
     eff_bots_path = _effective_bots_path(args, cfg, s_store, for_write=False)
+    inbound_backend = cfg.inbound.backend
 
     try:
         with acquire_daemon_lock(s_store.lock_path):
             try:
-                creds, webhook_url, work_webhook_url = store.load_all_daemon_secrets()
+                if inbound_backend == "webhook":
+                    creds, webhook_url, work_webhook_url = store.load_all_daemon_secrets()
+                    reloader: Callable[[], tuple[Credentials, str, str | None]] = (
+                        store.load_all_daemon_secrets
+                    )
+                else:
+                    creds = store.load_credentials()
+                    webhook_url = ""
+                    work_webhook_url = None
+                    reloader = lambda: (store.load_credentials(), "", None)
             except SecretStoreError as exc:
                 err.write(f"daemon startup error: {exc}\n")
                 return 1
@@ -715,7 +788,21 @@ def cmd_daemon(
                 err.write("daemon startup error: credentials missing owner user_id (fail-closed)\n")
                 return 1
 
-            secrets = tuple(s for s in (creds.bot_token, webhook_url, work_webhook_url) if s)
+            auth_tok = (
+                store.load_optional_webhook_auth_token()
+                if inbound_backend == "webhook"
+                else None
+            )
+            hmac_sec = (
+                store.load_optional_webhook_hmac_secret()
+                if inbound_backend == "webhook"
+                else None
+            )
+            secrets = tuple(
+                s
+                for s in (creds.bot_token, webhook_url, work_webhook_url, auth_tok, hmac_sec)
+                if s
+            )
             logger = build_bridge_logger(secrets=secrets, stream=err)
             client = (
                 client_factory(creds)
@@ -745,12 +832,17 @@ def cmd_daemon(
                 state_store=s_store,
                 webhook_url=webhook_url,
                 work_webhook_url=work_webhook_url,
+                inbound_backend=inbound_backend,
+                webhook_auth_header=cfg.inbound.webhook_auth_header,
+                webhook_hmac=cfg.inbound.webhook_hmac,
+                webhook_auth_token_getter=store.load_optional_webhook_auth_token,
+                webhook_hmac_secret_getter=store.load_optional_webhook_hmac_secret,
                 owner_user_id=creds.user_id,
                 inbox_root=eff_inbox,
                 webhook_transport=webhook_transport,
                 logger=logger,
                 coalesce_window_sec=coalesce_sec,
-                secret_reloader=store.load_all_daemon_secrets,
+                secret_reloader=reloader,
                 secret_backend=store.backend_name,
                 bots_config_path=eff_bots_path if eff_bots_path.is_file() else None,
                 unsupported_msg_notice=cfg.unsupported_msg_notice,
@@ -759,6 +851,35 @@ def cmd_daemon(
                 denied_upload_roots=cfg.denied_upload_dirs,
                 max_upload_mb=cfg.max_upload_mb,
             )
+
+            if inbound_backend == "command":
+                cmd_adapter = CommandAdapter(
+                    state_store=s_store,
+                    preset=cfg.inbound.command_preset,
+                    command_argv=cfg.inbound.command_argv,
+                    command_cwd=cfg.inbound.command_cwd,
+                    timeout_sec=cfg.inbound.command_timeout_sec,
+                    reply_mode=cfg.inbound.command_reply_mode,
+                    inject_guard=cfg.inbound.command_inject_guard,
+                    reply_sender=daemon.send_adapter_reply,
+                    typing_fn=daemon.send_typing_safe,
+                    owner_notice_fn=lambda msg, ctx: daemon._best_effort_owner_notice(
+                        msg,
+                        context_token=ctx,
+                        state=s_store.load(),
+                    ),
+                    error_recorder=daemon._set_last_error,
+                    secrets_getter=daemon._current_secrets,
+                    extra_env={
+                        "WXCLAW_CONFIG": str(cfg.config_path),
+                        "WXCLAW_INBOX_DIR": str(eff_inbox),
+                    },
+                    runner=command_runner,
+                    background=not bool(args.once),
+                    logger=logger,
+                )
+                daemon.inbound_adapter = cmd_adapter
+                daemon.inbound_backend = "command"
 
             stop_event = threading.Event()
             if not args.once and threading.current_thread() is threading.main_thread():
@@ -856,6 +977,7 @@ def _run_outbound_command(
         str(getattr(args, "chat_id", "") or "").strip()
         or os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
     )
+    thread_key = os.environ.get("WXCLAW_THREAD_KEY", "").strip()
     from_bot = bot_profile.slug
     use_direct = bool(getattr(args, "direct", False))
 
@@ -875,6 +997,7 @@ def _run_outbound_command(
                 "files": resolved_file_strs,
                 "from_bot": from_bot,
                 "chat_id": chat_id,
+                "thread_key": thread_key,
                 "task_title": clean_task_title,
                 "no_header": no_header,
                 "request_id": req_id,
@@ -888,6 +1011,7 @@ def _run_outbound_command(
                 "files": resolved_file_strs,
                 "from_bot": from_bot,
                 "chat_id": chat_id,
+                "thread_key": thread_key,
                 "task_title": clean_task_title,
                 "no_header": no_header,
                 "request_id": req_id,
@@ -981,6 +1105,7 @@ def _run_outbound_command(
             task_title=clean_task_title,
             text=partial_exc.delivered_text or text,
             file_names=partial_exc.delivered_file_names,
+            thread_key=thread_key,
         )
         err.write(f"send failed: {redact_text(str(partial_exc), [creds.bot_token])}\n")
         return 1
@@ -997,6 +1122,7 @@ def _run_outbound_command(
         task_title=clean_task_title,
         text=text,
         file_names=[p.name for p in file_paths],
+        thread_key=thread_key,
     )
 
     out.write(json.dumps(summary, ensure_ascii=False) + "\n")
@@ -1028,6 +1154,7 @@ def cmd_status(
 
     try:
         sock_status = query_outbox_status(s_store.outbox_socket_path)
+        inbound_backend = str(sock_status.get("inbound_backend") or cfg.inbound.backend)
         raw_backend = str(sock_status.get("secret_backend") or "").strip()
         if raw_backend and raw_backend != "unknown":
             backend_name = raw_backend
@@ -1047,6 +1174,7 @@ def cmd_status(
         )
         last_error = str(sock_status.get("last_error") or "")
     except OutboxError:
+        inbound_backend = cfg.inbound.backend
         store = secret_store or create_secret_store(cfg)
         backend_name = store.backend_name
         creds_ok = store.has_credentials()
@@ -1063,6 +1191,7 @@ def cmd_status(
     )
 
     report = {
+        "inbound_backend": inbound_backend,
         "secret_backend": backend_name,
         "credentials_ready": creds_ok,
         "webhook_ready": webhook_ok,
@@ -1100,7 +1229,8 @@ def cmd_inbox(
 
     s_store = _resolve_state_store(args, cfg, state_store)
     state = s_store.load()
-    rows = StateStore.list_inbox(state, limit=args.limit)
+    status_filter = getattr(args, "status", None)
+    rows = StateStore.list_inbox(state, limit=args.limit, status=status_filter)
     if args.json:
         out.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
         return 0
@@ -1116,12 +1246,72 @@ def cmd_inbox(
     return 0
 
 
+def cmd_session(
+    args: argparse.Namespace,
+    *,
+    state_store: StateStore | None = None,
+    out: Any = sys.stdout,
+    err: Any = sys.stderr,
+) -> int:
+    try:
+        cfg = _load_cli_config(args)
+    except ConfigError as exc:
+        err.write(f"session error: {exc}\n")
+        return 1
+
+    s_store = _resolve_state_store(args, cfg, state_store)
+    action = args.session_action
+    emit_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        limit = int(getattr(args, "limit", 100) or 100)
+        sessions = s_store.list_agent_sessions(limit=limit)
+        if emit_json:
+            out.write(json.dumps(sessions, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if not sessions:
+            out.write("No active CLI sessions.\n")
+            return 0
+        for item in sessions:
+            sid_disp = item["session_id"] or "(rolling-context)"
+            preset_disp = item["preset"] or "custom"
+            out.write(
+                f"[{item['updated_at']}] thread={item['thread_key']} preset={preset_disp} "
+                f"session_id={sid_disp} turns={item['turn_count']} last_msg_id={item['last_msg_id']}\n"
+            )
+        return 0
+
+    if action == "reset":
+        reset_all = bool(getattr(args, "all", False))
+        raw_tk = str(getattr(args, "thread_key", "") or "").strip()
+        thread_key = raw_tk or "default"
+        removed = s_store.reset_agent_session(thread_key, reset_all=reset_all)
+        res = {
+            "ok": True,
+            "reset_all": reset_all,
+            "thread_key": "*" if reset_all else thread_key,
+            "removed": removed,
+        }
+        if emit_json:
+            out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        else:
+            if reset_all:
+                out.write(f"Reset {removed} CLI session(s) (--all).\n")
+            else:
+                out.write(f"Reset CLI session '{thread_key}' (removed={removed}).\n")
+        return 0
+
+    err.write(f"Unknown session action: {action}\n")
+    return 2
+
+
 def cmd_dlq(
     args: argparse.Namespace,
     *,
     secret_store: SecretStore | None = None,
     state_store: StateStore | None = None,
     webhook_transport: HttpTransport | None = None,
+    command_runner: SubprocessRunnerFn | None = None,
     out: Any = sys.stdout,
     err: Any = sys.stderr,
 ) -> int:
@@ -1191,32 +1381,6 @@ def cmd_dlq(
             err.write(f"dlq replay error: dead-letter file missing 'payload' object: {dlq_file}\n")
             return 1
 
-        try:
-            store = secret_store or create_secret_store(cfg)
-            webhook_url = store.load_webhook_url(target="default")
-        except SecretStoreError as exc:
-            err.write(f"dlq replay error: {exc}\n")
-            return 1
-
-        transport = webhook_transport or UrllibTransport(bypass_proxy=False)
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        try:
-            resp = transport.request(
-                "POST",
-                webhook_url,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                body=body,
-                timeout=15.0,
-            )
-        except Exception as exc:
-            err.write(f"dlq replay failed: {redact_text(str(exc), [webhook_url])}\n")
-            return 1
-
-        if not (200 <= resp.status < 300):
-            err.write(f"dlq replay failed: Orca webhook returned HTTP {resp.status}\n")
-            return 1
-
-        dlq_file.unlink(missing_ok=True)
         primary_id = str(payload.get("msg_id") or safe_id)
         merged_ids = [str(x) for x in (payload.get("merged_msg_ids") or []) if str(x)]
         target_ids = list(dict.fromkeys([primary_id, *merged_ids]))
@@ -1228,15 +1392,100 @@ def cmd_dlq(
             for mid, rec in st.messages.items()
             if isinstance(rec, dict) and rec.get("dead_letter_path") == dlq_file_str
         ]
-        s_store.set_delivery_status([*target_ids, *extra_dlq_ids], status="delivered")
+        all_msg_ids = list(dict.fromkeys([*target_ids, *extra_dlq_ids]))
 
-        out.write(
-            json.dumps(
-                {"replayed": True, "msg_id": primary_id, "status": resp.status},
-                ensure_ascii=False,
+        inbound_backend = cfg.inbound.backend
+        if inbound_backend == "inbox":
+            inbox_adapter = InboxAdapter(state_store=s_store)
+            replay_res = inbox_adapter.replay_dead_letter(payload, msg_ids=all_msg_ids)
+        elif inbound_backend == "command":
+            store_opt = secret_store or create_secret_store(cfg)
+            creds_opt: Credentials | None = None
+            try:
+                creds_opt = store_opt.load_credentials()
+            except SecretStoreError:
+                creds_opt = None
+
+            def _dlq_reply_sender(
+                *,
+                msg_id: str,
+                text: str,
+                context_token: str = "",
+                thread_key: str = "",
+            ) -> None:
+                if creds_opt is None:
+                    return
+                snap_now = s_store.load()
+                latest_ctx = StateStore.latest_context_token(snap_now, creds_opt.user_id)
+                ilink = ILinkClient(base_url=creds_opt.baseurl, bot_token=creds_opt.bot_token)
+                summary = dispatch_outbound(
+                    client=ilink,
+                    to_user_id=creds_opt.user_id,
+                    owner_user_id=creds_opt.user_id,
+                    context_token=context_token or latest_ctx,
+                    fallback_context_token=latest_ctx,
+                    text=text,
+                    files=(),
+                    allowed_upload_roots=cfg.allowed_upload_dirs,
+                    denied_upload_roots=cfg.denied_upload_dirs,
+                    max_upload_mb=cfg.max_upload_mb,
+                )
+                s_store.append_outbound(
+                    in_reply_to_msg_id=msg_id,
+                    client_ids=summary.get("client_ids") or [],
+                    server_message_ids=summary.get("server_message_ids") or [],
+                    from_bot="front",
+                    chat_id=f"thread:{thread_key}" if thread_key else "",
+                    text=text,
+                    thread_key=thread_key,
+                )
+
+            cmd_adapter = CommandAdapter(
+                state_store=s_store,
+                preset=cfg.inbound.command_preset,
+                command_argv=cfg.inbound.command_argv,
+                command_cwd=cfg.inbound.command_cwd,
+                timeout_sec=cfg.inbound.command_timeout_sec,
+                reply_mode=cfg.inbound.command_reply_mode,
+                inject_guard=cfg.inbound.command_inject_guard,
+                reply_sender=_dlq_reply_sender,
+                extra_env={
+                    "WXCLAW_CONFIG": str(cfg.config_path),
+                    "WXCLAW_INBOX_DIR": str(cfg.inbox_dir),
+                },
+                runner=command_runner,
+                background=False,
             )
-            + "\n"
-        )
+            try:
+                replay_res = cmd_adapter.replay_dead_letter(payload, msg_ids=all_msg_ids)
+            except Exception as exc:
+                err.write(f"dlq replay failed: {redact_text(str(exc))}\n")
+                return 1
+        else:
+            try:
+                store = secret_store or create_secret_store(cfg)
+                webhook_url = store.load_webhook_url(target="default")
+            except SecretStoreError as exc:
+                err.write(f"dlq replay error: {exc}\n")
+                return 1
+
+            wh_adapter = WebhookAdapter(
+                state_store=s_store,
+                url_getter=lambda: webhook_url,
+                transport=webhook_transport or UrllibTransport(bypass_proxy=False),
+                auth_header=cfg.inbound.webhook_auth_header,
+                auth_token_getter=store.load_optional_webhook_auth_token,
+                require_hmac=cfg.inbound.webhook_hmac,
+                hmac_secret_getter=store.load_optional_webhook_hmac_secret,
+            )
+            try:
+                replay_res = wh_adapter.replay_dead_letter(payload, msg_ids=all_msg_ids)
+            except Exception as exc:
+                err.write(f"dlq replay failed: {redact_text(str(exc), [webhook_url])}\n")
+                return 1
+
+        dlq_file.unlink(missing_ok=True)
+        out.write(json.dumps(replay_res, ensure_ascii=False) + "\n")
         return 0
 
     err.write(f"Unknown dlq action: {action}\n")
@@ -1461,6 +1710,7 @@ def cmd_exec(
     *,
     state_store: StateStore | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    orca_resolver: Callable[[], str | None] = resolve_orca_binary,
     exec_timeout: float = 300.0,
     out: Any = sys.stdout,
     err: Any = sys.stderr,
@@ -1539,39 +1789,47 @@ def cmd_exec(
             stderr_str = err_str
     elif kind in {"argv", "gmail_send"}:
         argv = [str(x) for x in (spec.get("argv") or [])]
+        orca_missing_for_gmail = False
         if kind == "gmail_send" and argv and argv[0] == "orca":
-            resolved_orca = resolve_orca_binary()
+            resolved_orca = orca_resolver()
             if resolved_orca:
                 argv[0] = resolved_orca
-        cwd = str(spec.get("cwd") or os.getcwd())
-        try:
-            proc = runner(
-                argv,
-                cwd=cwd,
-                shell=False,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=exec_timeout,
-            )
-            exit_code = int(proc.returncode)
-            stdout_str = proc.stdout or ""
-            stderr_str = proc.stderr or ""
-            exec_ok = exit_code == 0
-            if exec_ok:
-                summary_str = "exit_code=0"
             else:
-                err_str = (stderr_str or stdout_str or f"exit_code={exit_code}").strip()[:200]
-        except subprocess.TimeoutExpired:
-            exec_ok = False
-            exit_code = 124
-            err_str = f"command timed out after {exec_timeout}s"
-            stderr_str = err_str
-        except Exception as exc:
-            exec_ok = False
-            exit_code = 1
-            err_str = redact_text(str(exc))
-            stderr_str = err_str
+                orca_missing_for_gmail = True
+                exec_ok = False
+                exit_code = 127
+                err_str = ORCA_GMAIL_UNAVAILABLE_MSG
+                stderr_str = err_str
+        cwd = str(spec.get("cwd") or os.getcwd())
+        if not orca_missing_for_gmail:
+            try:
+                proc = runner(
+                    argv,
+                    cwd=cwd,
+                    shell=False,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=exec_timeout,
+                )
+                exit_code = int(proc.returncode)
+                stdout_str = proc.stdout or ""
+                stderr_str = proc.stderr or ""
+                exec_ok = exit_code == 0
+                if exec_ok:
+                    summary_str = "exit_code=0"
+                else:
+                    err_str = (stderr_str or stdout_str or f"exit_code={exit_code}").strip()[:200]
+            except subprocess.TimeoutExpired:
+                exec_ok = False
+                exit_code = 124
+                err_str = f"command timed out after {exec_timeout}s"
+                stderr_str = err_str
+            except Exception as exc:
+                exec_ok = False
+                exit_code = 1
+                err_str = redact_text(str(exc))
+                stderr_str = err_str
     else:
         err_str = f"unsupported approval kind: {kind}"
 
@@ -1739,21 +1997,43 @@ def cmd_doctor(
             err.write(f"[FAIL] config: {exc}\n")
         return 1
 
-    # 3. Orca CLI
+    # 3. Orca CLI (required only when inbound.backend == 'webhook' with Orca-targeted bots)
+    inbound_backend = cfg.inbound.backend
+    orca_configured = inbound_backend == "webhook"
+    if eff_bots_path.is_file():
+        try:
+            reg_preview = load_bot_registry(eff_bots_path)
+            if not any(bool(p.orca_target) for p in reg_preview.values()):
+                orca_configured = False
+        except Exception:
+            pass
+
     orca_bin = resolve_orca_binary()
-    discover = orca_bots_discoverer or query_live_orca_bots
-    orca_ok, live_bots = discover()
-    _add_check(
-        "orca_cli",
-        "ok" if orca_ok else "warn",
-        (
-            f"Orca CLI reachable ({orca_bin or 'orca'}, {len(live_bots)} bot key(s))"
-            if orca_ok
-            else "Orca CLI not reachable (start Orca desktop app or add 'orca' to PATH)"
-        ),
-        orca_bin=orca_bin,
-        reachable=orca_ok,
-    )
+    if inbound_backend != "webhook" or not orca_configured:
+        orca_ok = False
+        live_bots = {}
+        _add_check(
+            "orca_cli",
+            "skip",
+            f"Skipped (inbound.backend={inbound_backend}; Orca is optional)",
+            orca_bin=orca_bin,
+            reachable=False,
+            inbound_backend=inbound_backend,
+        )
+    else:
+        discover = orca_bots_discoverer or query_live_orca_bots
+        orca_ok, live_bots = discover()
+        _add_check(
+            "orca_cli",
+            "ok" if orca_ok else "warn",
+            (
+                f"Orca CLI reachable ({orca_bin or 'orca'}, {len(live_bots)} bot key(s))"
+                if orca_ok
+                else "Orca CLI not reachable (start Orca desktop app or add 'orca' to PATH)"
+            ),
+            orca_bin=orca_bin,
+            reachable=orca_ok,
+        )
 
     # 4. SQLite WAL state DB
     s_store = _resolve_state_store(args, cfg, state_store)
@@ -1799,19 +2079,30 @@ def cmd_doctor(
             backend_name = store.backend_name
             creds_ok = store.has_credentials()
             webhook_ok = store.has_webhook_url(target="default")
-        sec_status = "ok" if (creds_ok and webhook_ok) else "warn"
-        sec_hint = ""
-        if not creds_ok:
-            sec_hint += " [run 'wxclaw login']"
-        if not webhook_ok:
-            sec_hint += " [run 'wxclaw set-webhook']"
+        if inbound_backend == "webhook":
+            sec_status = "ok" if (creds_ok and webhook_ok) else "warn"
+            sec_hint = ""
+            if not creds_ok:
+                sec_hint += " [run 'wxclaw login']"
+            if not webhook_ok:
+                sec_hint += " [run 'wxclaw set-webhook']"
+            sec_summary = (
+                f"backend={backend_name} credentials_ready={creds_ok} webhook_ready={webhook_ok}{sec_hint}"
+            )
+        else:
+            sec_status = "ok" if creds_ok else "warn"
+            sec_hint = " [run 'wxclaw login']" if not creds_ok else ""
+            sec_summary = (
+                f"backend={backend_name} credentials_ready={creds_ok} inbound_backend={inbound_backend}{sec_hint}"
+            )
         _add_check(
             "secrets",
             sec_status,
-            f"backend={backend_name} credentials_ready={creds_ok} webhook_ready={webhook_ok}{sec_hint}",
+            sec_summary,
             backend=backend_name,
             credentials_ready=creds_ok,
             webhook_ready=webhook_ok,
+            inbound_backend=inbound_backend,
         )
     except SecretStoreError as exc:
         _add_check("secrets", "fail", f"Secret store error: {exc}")
@@ -2210,6 +2501,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Onboarding topology: 'single' (1 existing bot) or 'multi' (1 front router + N specialists).",
     )
+    p_init.add_argument(
+        "--backend",
+        choices=["webhook", "command", "inbox"],
+        default=None,
+        help="Inbound adapter backend: 'webhook' (default: Orca/HTTP), 'command' (local CLI), or 'inbox' (pull queue).",
+    )
+    p_init.add_argument(
+        "--preset",
+        choices=["claude", "codex", "gemini", "agy", "opencode"],
+        default="",
+        help="Built-in local CLI preset when --backend=command.",
+    )
+    p_init.add_argument(
+        "--command-cwd",
+        default="",
+        help="Optional working directory for --backend=command.",
+    )
     p_init.add_argument("--front-orca-name", default="", help="Existing Orca bot name/target for front entry.")
     p_init.add_argument("--front-slug", default="front", help="Slug for front bot (default: front).")
     p_init.add_argument("--front-display", default="", help="Display name for front bot.")
@@ -2233,9 +2541,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bot_list = bot_sub.add_parser("list", help="Compare bots.json against live 'orca bot list'.")
     p_bot_list.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    p_bot_add = bot_sub.add_parser("add", help="Register or update an Orca bot in bots.json.")
+    p_bot_add = bot_sub.add_parser("add", help="Register or update a bot profile in bots.json.")
     p_bot_add.add_argument("slug", help="Short bot slug for --from-bot (e.g. front, assistant, coder).")
-    p_bot_add.add_argument("--orca-name", required=True, help="Orca bot name or target (e.g. my-bot or bot:my-bot).")
+    p_bot_add.add_argument(
+        "--orca-name",
+        default="",
+        help="Orca bot name or target (e.g. my-bot or bot:my-bot); omit for standalone CLI profiles.",
+    )
     p_bot_add.add_argument("--display", default="", help="WeChat header display name (defaults to Orca name).")
     p_bot_add.add_argument("--alias", action="append", default=[], help="Additional alias (repeatable).")
     p_bot_add.add_argument(
@@ -2286,9 +2598,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wh.add_argument(
         "--target",
-        choices=["default", "work"],
+        choices=["default", "work", "auth-token", "hmac-secret"],
         default="default",
-        help="Webhook slot: 'default' (front-desk bot) or deprecated 'work' slot.",
+        help="Secret slot: 'default' (webhook URL), 'auth-token', 'hmac-secret', or deprecated 'work'.",
     )
 
     p_daemon = sub.add_parser(
@@ -2380,7 +2692,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inbox = sub.add_parser("inbox", help="Show recent inbound messages and decrypted attachment paths.")
     p_inbox.add_argument("--limit", type=int, default=20, help="Max messages to list (default: 20).")
+    p_inbox.add_argument(
+        "--status",
+        default="",
+        help="Optional message status filter (e.g. 'queued', 'delivered', 'dead_letter').",
+    )
     p_inbox.add_argument("--json", action="store_true", help="Emit JSON array.")
+
+    p_sess = sub.add_parser(
+        "session",
+        help="Inspect or reset multi-turn CLI sessions stored in SQLite WAL agent_sessions.",
+    )
+    sess_sub = p_sess.add_subparsers(dest="session_action", required=True)
+    p_sess_list = sess_sub.add_parser("list", help="List multi-turn CLI sessions.")
+    p_sess_list.add_argument("--limit", type=int, default=100, help="Max sessions to list (default: 100).")
+    p_sess_list.add_argument("--json", action="store_true", help="Emit JSON array.")
+    p_sess_reset = sess_sub.add_parser("reset", help="Reset a specific thread_key session (default: 'default') or --all.")
+    p_sess_reset.add_argument("thread_key", nargs="?", default="default", help="Thread key to reset (default: default).")
+    p_sess_reset.add_argument("--all", action="store_true", help="Reset all stored CLI sessions.")
+    p_sess_reset.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_dlq = sub.add_parser("dlq", help="Inspect or replay failed Orca webhook dead-letter files.")
     dlq_sub = p_dlq.add_subparsers(dest="dlq_action", required=True)
@@ -2599,6 +2929,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.cmd == "inbox":
         return cmd_inbox(args)
+    if args.cmd == "session":
+        return cmd_session(args)
     if args.cmd == "dlq":
         return cmd_dlq(args)
     if args.cmd == "service":

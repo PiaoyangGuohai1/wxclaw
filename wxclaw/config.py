@@ -10,9 +10,10 @@ Layer separation:
 from __future__ import annotations
 
 import os
+import shlex
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,19 @@ DEFAULT_MAX_UPLOAD_MB = 20.0
 DEFAULT_UNSUPPORTED_MSG_NOTICE = (
     "暂不支持直接转发该微信消息类型（如公众号卡片或合并聊天记录）。"
     "公众号请复制链接发纯文本；电脑端群聊可使用系统分享扩展转发。"
+)
+
+DEFAULT_INBOUND_BACKEND = "webhook"
+VALID_INBOUND_BACKENDS: frozenset[str] = frozenset({"webhook", "command", "inbox"})
+VALID_COMMAND_PRESETS: frozenset[str] = frozenset(
+    {"", "claude", "codex", "gemini", "agy", "opencode"}
+)
+DEFAULT_COMMAND_TIMEOUT_SEC = 180.0
+DEFAULT_COMMAND_REPLY_MODE = "auto_stdout"
+VALID_COMMAND_REPLY_MODES: frozenset[str] = frozenset({"auto_stdout", "self_reply"})
+DEFAULT_COMMAND_INJECT_GUARD = True
+_FORBIDDEN_INBOUND_PLAINTEXT_SECRET_KEYS: frozenset[str] = frozenset(
+    {"webhook_auth_token", "webhook_hmac_secret"}
 )
 
 SENSITIVE_DOT_SEGMENTS: frozenset[str] = frozenset(
@@ -163,6 +177,68 @@ def _parse_toml_path_list(
     return _dedup_paths(_expand_path(item, home=home) for item in raw_val if item.strip())
 
 
+def _parse_bool_value(raw: Any, *, field_name: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigError(f"Invalid boolean value for '{field_name}': {raw!r}")
+
+
+def _validate_http_header_name(raw: str, *, field_name: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(
+        ch.isspace() or ord(ch) < 0x21 or ord(ch) >= 0x7F or ch == ":"
+        for ch in cleaned
+    ):
+        raise ConfigError(
+            f"Invalid HTTP header name in '{field_name}': must be a valid ASCII header token"
+        )
+    return cleaned
+
+
+def _parse_command_argv_env(raw: str) -> tuple[str, ...]:
+    stripped = raw.strip()
+    if not stripped:
+        return ()
+    if stripped.startswith("["):
+        import json
+
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                f"Invalid JSON list in WXCLAW_INBOUND_COMMAND_ARGV: {exc}"
+            ) from exc
+        if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+            raise ConfigError("WXCLAW_INBOUND_COMMAND_ARGV JSON must be a list of strings")
+        return tuple(parsed)
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError as exc:
+        raise ConfigError(f"Malformed WXCLAW_INBOUND_COMMAND_ARGV: {exc}") from exc
+    return tuple(tokens)
+
+
+@dataclass(frozen=True)
+class InboundConfig:
+    backend: str = DEFAULT_INBOUND_BACKEND
+    webhook_auth_header: str = ""
+    webhook_hmac: bool = False
+    command_preset: str = ""
+    command_argv: tuple[str, ...] = ()
+    command_cwd: str = ""
+    command_timeout_sec: float = DEFAULT_COMMAND_TIMEOUT_SEC
+    command_reply_mode: str = DEFAULT_COMMAND_REPLY_MODE
+    command_inject_guard: bool = DEFAULT_COMMAND_INJECT_GUARD
+
+
 @dataclass(frozen=True)
 class WxclawConfig:
     config_path: Path
@@ -181,6 +257,7 @@ class WxclawConfig:
     max_upload_mb: float = DEFAULT_MAX_UPLOAD_MB
     work_route_prefixes: tuple[str, ...] = ()
     unsupported_msg_notice: str = DEFAULT_UNSUPPORTED_MSG_NOTICE
+    inbound: InboundConfig = field(default_factory=InboundConfig)
 
     @property
     def config_dir(self) -> Path:
@@ -400,6 +477,152 @@ def load_config(
     else:
         unsupported_msg_notice = DEFAULT_UNSUPPORTED_MSG_NOTICE
 
+    raw_inbound = toml_data.get("inbound")
+    if raw_inbound is None:
+        inbound_toml: dict[str, Any] = {}
+    elif isinstance(raw_inbound, dict):
+        inbound_toml = dict(raw_inbound)
+    else:
+        raise ConfigError("Config '[inbound]' must be a TOML table")
+
+    for forbidden_key in _FORBIDDEN_INBOUND_PLAINTEXT_SECRET_KEYS:
+        if forbidden_key in inbound_toml or forbidden_key in toml_data:
+            raise ConfigError(
+                f"Plaintext secret field '{forbidden_key}' is forbidden in config.toml; "
+                "store secrets in Layer 3 secret store ('webhook-auth-token' / 'webhook-hmac-secret')"
+            )
+
+    inbound_backend = (
+        env.get("WXCLAW_INBOUND_BACKEND", "").strip()
+        or str(inbound_toml.get("backend") or DEFAULT_INBOUND_BACKEND).strip()
+    ).lower()
+    if inbound_backend not in VALID_INBOUND_BACKENDS:
+        allowed_in = ", ".join(sorted(VALID_INBOUND_BACKENDS))
+        raise ConfigError(
+            f"Invalid inbound.backend {inbound_backend!r}; expected one of: {allowed_in}"
+        )
+
+    raw_auth_hdr_env = env.get("WXCLAW_INBOUND_WEBHOOK_AUTH_HEADER")
+    if raw_auth_hdr_env is not None and raw_auth_hdr_env.strip():
+        webhook_auth_header = _validate_http_header_name(
+            raw_auth_hdr_env, field_name="WXCLAW_INBOUND_WEBHOOK_AUTH_HEADER"
+        )
+    elif "webhook_auth_header" in inbound_toml:
+        if not isinstance(inbound_toml["webhook_auth_header"], str):
+            raise ConfigError("Config 'inbound.webhook_auth_header' must be a string")
+        webhook_auth_header = _validate_http_header_name(
+            inbound_toml["webhook_auth_header"], field_name="inbound.webhook_auth_header"
+        )
+    else:
+        webhook_auth_header = ""
+
+    raw_hmac_env = env.get("WXCLAW_INBOUND_WEBHOOK_HMAC", "").strip()
+    if raw_hmac_env:
+        webhook_hmac = _parse_bool_value(
+            raw_hmac_env, field_name="WXCLAW_INBOUND_WEBHOOK_HMAC"
+        )
+    elif "webhook_hmac" in inbound_toml:
+        webhook_hmac = _parse_bool_value(
+            inbound_toml["webhook_hmac"], field_name="inbound.webhook_hmac"
+        )
+    else:
+        webhook_hmac = False
+
+    raw_preset_env = env.get("WXCLAW_INBOUND_COMMAND_PRESET")
+    if raw_preset_env is not None and raw_preset_env.strip():
+        command_preset = raw_preset_env.strip().lower()
+    elif "command_preset" in inbound_toml:
+        if not isinstance(inbound_toml["command_preset"], str):
+            raise ConfigError("Config 'inbound.command_preset' must be a string")
+        command_preset = inbound_toml["command_preset"].strip().lower()
+    else:
+        command_preset = ""
+    if command_preset not in VALID_COMMAND_PRESETS:
+        allowed_p = ", ".join(sorted(p for p in VALID_COMMAND_PRESETS if p))
+        raise ConfigError(
+            f"Invalid inbound.command_preset {command_preset!r}; expected empty or one of: {allowed_p}"
+        )
+
+    if "WXCLAW_INBOUND_COMMAND_ARGV" in env and env["WXCLAW_INBOUND_COMMAND_ARGV"].strip():
+        command_argv = _parse_command_argv_env(env["WXCLAW_INBOUND_COMMAND_ARGV"])
+    elif "command_argv" in inbound_toml:
+        raw_cargv = inbound_toml["command_argv"]
+        if not isinstance(raw_cargv, list) or not all(isinstance(x, str) for x in raw_cargv):
+            raise ConfigError("Config 'inbound.command_argv' must be a list of strings")
+        command_argv = tuple(raw_cargv)
+    else:
+        command_argv = ()
+
+    if command_argv and not command_argv[0].strip():
+        raise ConfigError("Config 'inbound.command_argv[0]' must be a non-empty executable")
+    if inbound_backend == "command" and not command_argv and not command_preset:
+        raise ConfigError(
+            "inbound.backend='command' requires either 'inbound.command_preset' "
+            "(claude|codex|gemini|agy|opencode) or non-empty 'inbound.command_argv'"
+        )
+
+    raw_cmd_cwd = (
+        env.get("WXCLAW_INBOUND_COMMAND_CWD", "").strip()
+        or inbound_toml.get("command_cwd")
+    )
+    if raw_cmd_cwd is not None and str(raw_cmd_cwd).strip():
+        if not isinstance(raw_cmd_cwd, str):
+            raise ConfigError("Config 'inbound.command_cwd' must be a path string")
+        command_cwd = str(_expand_path(raw_cmd_cwd, home=eff_home))
+    else:
+        command_cwd = ""
+
+    raw_timeout_env = env.get("WXCLAW_INBOUND_COMMAND_TIMEOUT_SEC", "").strip()
+    raw_timeout_val: Any = (
+        raw_timeout_env
+        if raw_timeout_env
+        else inbound_toml.get("command_timeout_sec", DEFAULT_COMMAND_TIMEOUT_SEC)
+    )
+    if isinstance(raw_timeout_val, bool):
+        raise ConfigError("Invalid inbound.command_timeout_sec: must be a positive number")
+    try:
+        command_timeout_sec = float(raw_timeout_val)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"Invalid inbound.command_timeout_sec {raw_timeout_val!r}: must be a positive number"
+        ) from exc
+    if command_timeout_sec <= 0:
+        raise ConfigError("inbound.command_timeout_sec must be positive")
+
+    command_reply_mode = (
+        env.get("WXCLAW_INBOUND_COMMAND_REPLY_MODE", "").strip()
+        or str(inbound_toml.get("command_reply_mode") or DEFAULT_COMMAND_REPLY_MODE).strip()
+    ).lower()
+    if command_reply_mode not in VALID_COMMAND_REPLY_MODES:
+        allowed_rm = ", ".join(sorted(VALID_COMMAND_REPLY_MODES))
+        raise ConfigError(
+            f"Invalid inbound.command_reply_mode {command_reply_mode!r}; expected one of: {allowed_rm}"
+        )
+
+    raw_guard_env = env.get("WXCLAW_INBOUND_COMMAND_INJECT_GUARD", "").strip()
+    if raw_guard_env:
+        command_inject_guard = _parse_bool_value(
+            raw_guard_env, field_name="WXCLAW_INBOUND_COMMAND_INJECT_GUARD"
+        )
+    elif "command_inject_guard" in inbound_toml:
+        command_inject_guard = _parse_bool_value(
+            inbound_toml["command_inject_guard"], field_name="inbound.command_inject_guard"
+        )
+    else:
+        command_inject_guard = DEFAULT_COMMAND_INJECT_GUARD
+
+    inbound_cfg = InboundConfig(
+        backend=inbound_backend,
+        webhook_auth_header=webhook_auth_header,
+        webhook_hmac=webhook_hmac,
+        command_preset=command_preset,
+        command_argv=command_argv,
+        command_cwd=command_cwd,
+        command_timeout_sec=command_timeout_sec,
+        command_reply_mode=command_reply_mode,
+        command_inject_guard=command_inject_guard,
+    )
+
     return WxclawConfig(
         config_path=resolved_cfg_path,
         state_dir=state_dir,
@@ -417,12 +640,54 @@ def load_config(
         max_upload_mb=max_upload_mb,
         work_route_prefixes=work_route_prefixes,
         unsupported_msg_notice=unsupported_msg_notice,
+        inbound=inbound_cfg,
     )
 
 
-def render_starter_config_toml() -> str:
+def render_starter_config_toml(
+    *,
+    backend: str = DEFAULT_INBOUND_BACKEND,
+    preset: str = "",
+    command_cwd: str = "",
+) -> str:
     """Render starter `~/.config/wxclaw/config.toml` created by `wxclaw init`."""
-    return """# wxclaw configuration (4-layer model: Code / ~/.config/wxclaw / Secrets / ~/.local/share/wxclaw)
+    clean_backend = (backend or DEFAULT_INBOUND_BACKEND).strip().lower()
+    clean_preset = (preset or "").strip().lower()
+    clean_cwd = (command_cwd or "").strip()
+
+    if clean_backend == "command":
+        preset_val = clean_preset or "claude"
+        cwd_line = f'command_cwd = "{clean_cwd}"' if clean_cwd else '# command_cwd = "~/Workspace"'
+        inbound_block = f"""# Inbound dispatch adapter: "webhook" (Orca / custom HTTP) | "command" (local CLI) | "inbox" (pull queue)
+[inbound]
+backend = "command"
+command_preset = "{preset_val}"
+# command_argv = ["claude", "-p", "--output-format", "json", "{{prompt}}"]
+{cwd_line}
+command_timeout_sec = 180.0
+command_reply_mode = "auto_stdout"
+command_inject_guard = true
+"""
+    elif clean_backend == "inbox":
+        inbound_block = """# Inbound dispatch adapter: "webhook" (Orca / custom HTTP) | "command" (local CLI) | "inbox" (pull queue)
+[inbound]
+backend = "inbox"
+"""
+    else:
+        inbound_block = """# Inbound dispatch adapter: "webhook" (default: Orca or any HTTP JSON receiver) | "command" | "inbox"
+[inbound]
+backend = "webhook"
+# webhook_auth_header = "Authorization"   # Value read from Layer 3 secret slot 'webhook-auth-token'
+# webhook_hmac = false                    # Sends X-Wxclaw-Signature-256 using slot 'webhook-hmac-secret'
+# command_preset = "claude"               # "claude" | "codex" | "gemini" | "agy" | "opencode"
+# command_argv = ["claude", "-p", "--output-format", "json", "{prompt}"]
+# command_cwd = "~/Workspace"
+# command_timeout_sec = 180.0
+# command_reply_mode = "auto_stdout"      # "auto_stdout" | "self_reply"
+# command_inject_guard = true
+"""
+
+    return f"""# wxclaw configuration (4-layer model: Code / ~/.config/wxclaw / Secrets / ~/.local/share/wxclaw)
 # Environment variables (WXCLAW_*) override values in this file.
 
 # Layer 2: Bot registry location (defaults to ~/.config/wxclaw/bots.json)
@@ -451,4 +716,5 @@ max_upload_mb = 20.0
 # denied_upload_dirs = ["~/Workspace/Private"]
 # allowed_text_dirs = ["~/Workspace", "/tmp", "/private/tmp"]
 # denied_text_dirs = ["~/Workspace/Private"]
-"""
+
+{inbound_block}"""

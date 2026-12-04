@@ -17,6 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from wxclaw.adapters import (
+    WEBHOOK_DEAD_LETTER_NOTICE,
+    InboundAdapter,
+    InboxAdapter,
+    WebhookAdapter,
+)
 from wxclaw.approvals import (
     DEFAULT_PENDING_TTL_SEC,
     ApprovalError,
@@ -743,9 +749,15 @@ class BridgeDaemon:
         *,
         client: ILinkClient,
         state_store: StateStore,
-        webhook_url: str,
         owner_user_id: str,
+        webhook_url: str = "",
         work_webhook_url: str | None = None,
+        inbound_backend: str = "webhook",
+        inbound_adapter: InboundAdapter | None = None,
+        webhook_auth_header: str = "",
+        webhook_hmac: bool = False,
+        webhook_auth_token_getter: Callable[[], str | None] | None = None,
+        webhook_hmac_secret_getter: Callable[[], str | None] | None = None,
         outbox_client: ILinkClient | None = None,
         typing_client: ILinkClient | None = None,
         inbox_root: Path = DEFAULT_INBOX_ROOT,
@@ -814,6 +826,8 @@ class BridgeDaemon:
         self._completed_requests: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._typing_lock = threading.Lock()
         self._last_typing_warn_mono: float | None = None
+        self._webhook_auth_token_getter = webhook_auth_token_getter
+        self._webhook_hmac_secret_getter = webhook_hmac_secret_getter
         self._secrets: tuple[str, ...] = self._collect_secrets()
         self.logger = logger or build_bridge_logger(secrets=self._secrets)
         self._sync_logger_secrets()
@@ -822,6 +836,47 @@ class BridgeDaemon:
         self._last_poll_ok_epoch: float | None = parse_iso_epoch(init_state.last_poll_ok_at)
         self._last_error: str = ""
         self._status_flags: tuple[bool, bool, bool] = self._compute_status_flags()
+        if inbound_adapter is not None:
+            self.inbound_adapter: InboundAdapter = inbound_adapter
+            self.inbound_backend = inbound_adapter.backend_name
+        else:
+            clean_backend = (inbound_backend or "webhook").strip().lower() or "webhook"
+            self.inbound_backend = clean_backend
+            if clean_backend == "inbox":
+                self.inbound_adapter = InboxAdapter(
+                    state_store=self.state_store,
+                    logger=self.logger,
+                )
+            else:
+                self.inbound_adapter = WebhookAdapter(
+                    state_store=self.state_store,
+                    url_getter=self._current_webhook_url,
+                    secrets_getter=self._current_secrets,
+                    transport=self.webhook_transport,
+                    auth_header=webhook_auth_header,
+                    auth_token_getter=webhook_auth_token_getter,
+                    require_hmac=webhook_hmac,
+                    hmac_secret_getter=webhook_hmac_secret_getter,
+                    owner_notice_fn=lambda msg, ctx: self._best_effort_owner_notice(
+                        msg,
+                        context_token=ctx,
+                        state=self.state_store.load(),
+                    ),
+                    error_recorder=self._set_last_error,
+                    logger=self.logger,
+                    sleep_fn=self.sleep_fn,
+                )
+
+    def _current_webhook_url(self) -> str:
+        with self._creds_lock:
+            return self.webhook_url
+
+    def _current_secrets(self) -> tuple[str, ...]:
+        with self._creds_lock:
+            return self._secrets
+
+    def _set_last_error(self, err_msg: str) -> None:
+        self._last_error = err_msg
 
     def _compute_status_flags(self) -> tuple[bool, bool, bool]:
         creds_ok = bool(
@@ -834,6 +889,18 @@ class BridgeDaemon:
         return (creds_ok, webhook_ok, work_webhook_ok)
 
     def _collect_secrets(self) -> tuple[str, ...]:
+        auth_tok = None
+        hmac_sec = None
+        if self._webhook_auth_token_getter is not None:
+            try:
+                auth_tok = self._webhook_auth_token_getter()
+            except Exception:
+                auth_tok = None
+        if self._webhook_hmac_secret_getter is not None:
+            try:
+                hmac_sec = self._webhook_hmac_secret_getter()
+            except Exception:
+                hmac_sec = None
         return tuple(
             s
             for s in (
@@ -842,6 +909,8 @@ class BridgeDaemon:
                 self.typing_client.bot_token,
                 self.webhook_url,
                 self.work_webhook_url,
+                auth_tok,
+                hmac_sec,
             )
             if s
         )
@@ -1014,6 +1083,7 @@ class BridgeDaemon:
             return {
                 "ok": True,
                 "result": {
+                    "inbound_backend": self.inbound_backend,
                     "secret_backend": self.secret_backend,
                     "credentials_ready": creds_ok,
                     "webhook_ready": webhook_ok,
@@ -1100,6 +1170,7 @@ class BridgeDaemon:
             )
 
         chat_id = str(req.get("chat_id") or "").strip()
+        thread_key = str(req.get("thread_key") or "").strip()
 
         if deadline_epoch is not None and time.time() >= deadline_epoch:
             return {
@@ -1197,6 +1268,7 @@ class BridgeDaemon:
                     task_title=clean_task_title,
                     text=partial_exc.delivered_text or text,
                     file_names=partial_exc.delivered_file_names,
+                    thread_key=thread_key,
                 )
                 redacted = redact_text(str(partial_exc), secrets)
                 self.logger.warning(
@@ -1243,6 +1315,7 @@ class BridgeDaemon:
                 task_title=clean_task_title,
                 text=text,
                 file_names=[p.name for p in file_paths],
+                thread_key=thread_key,
             )
 
             self.logger.info(
@@ -1257,6 +1330,73 @@ class BridgeDaemon:
             resp = {"ok": True, "result": summary}
             self._store_cached_outbox_response(request_id, resp)
             return resp
+
+    def send_adapter_reply(
+        self,
+        *,
+        msg_id: str,
+        text: str,
+        context_token: str = "",
+        thread_key: str = "",
+    ) -> dict[str, Any]:
+        """Deliver an `auto_stdout` or `/reset` reply from `CommandAdapter` under `_send_lock`."""
+        with self._creds_lock:
+            owner_id = self.owner_user_id
+            secrets = self._secrets
+            outbox_client = (
+                _clone_dedicated_client(self.outbox_client)
+                if type(self.outbox_client) is ILinkClient
+                else self.outbox_client
+            )
+        front_slug = self._default_front_bot_slug()
+        chat_tag = f"thread:{thread_key}" if thread_key else ""
+        with self._send_lock:
+            state = self.state_store.load()
+            eff_ctx = context_token.strip()
+            if not eff_ctx and msg_id:
+                try:
+                    _, eff_ctx = StateStore.resolve_reply_target(state, msg_id)
+                except LookupError:
+                    eff_ctx = ""
+            latest_ctx = StateStore.latest_context_token(state, owner_id)
+            try:
+                summary = dispatch_outbound(
+                    client=outbox_client,
+                    to_user_id=owner_id,
+                    owner_user_id=owner_id,
+                    context_token=eff_ctx or latest_ctx,
+                    fallback_context_token=latest_ctx,
+                    text=text,
+                    files=(),
+                    allowed_upload_roots=self.allowed_upload_roots,
+                    denied_upload_roots=self.denied_upload_roots,
+                    max_upload_mb=self.max_upload_mb,
+                )
+            except PartialOutboundDeliveryError as partial_exc:
+                self.state_store.append_outbound(
+                    in_reply_to_msg_id=msg_id,
+                    client_ids=partial_exc.client_ids,
+                    server_message_ids=partial_exc.server_message_ids,
+                    from_bot=front_slug,
+                    chat_id=chat_tag,
+                    text=partial_exc.delivered_text or text,
+                    thread_key=thread_key,
+                )
+                self.logger.warning(
+                    "CommandAdapter reply partial failure: %s",
+                    redact_text(str(partial_exc), secrets),
+                )
+                raise
+            self.state_store.append_outbound(
+                in_reply_to_msg_id=msg_id,
+                client_ids=summary.get("client_ids") or [],
+                server_message_ids=summary.get("server_message_ids") or [],
+                from_bot=front_slug,
+                chat_id=chat_tag,
+                text=text,
+                thread_key=thread_key,
+            )
+            return summary
 
     def _send_owner_receipt_sync(
         self,
@@ -1424,6 +1564,7 @@ class BridgeDaemon:
                 "error": "approve_propose 'spec' must be an object",
             }
         chat_id = str(req.get("chat_id") or "").strip()
+        thread_key = str(req.get("thread_key") or "").strip()
         task_title = str(req.get("task_title") or "")
         reply_to_msg_id = str(req.get("reply_to_msg_id") or "").strip()
         try:
@@ -1738,7 +1879,10 @@ class BridgeDaemon:
     def _recover_pending_messages(self, state: BridgeState) -> list[_PreparedMsg]:
         recovered: list[_PreparedMsg] = []
         for msg_id, rec in state.messages.items():
-            if not isinstance(rec, dict) or rec.get("status") != "pending":
+            if not isinstance(rec, dict) or rec.get("status") not in {"pending", "processing"}:
+                continue
+            clean_mid = str(rec.get("msg_id") or msg_id)
+            if self.inbound_adapter.is_in_flight(clean_mid):
                 continue
             sender_id = str(rec.get("sender_id") or "").strip()
             if sender_id != self.owner_user_id:
@@ -1747,7 +1891,7 @@ class BridgeDaemon:
             ref_text = str(rec.get("ref_text") or "")
             recovered.append(
                 _PreparedMsg(
-                    msg_id=str(rec.get("msg_id") or msg_id),
+                    msg_id=clean_mid,
                     sender_id=sender_id,
                     context_token=str(rec.get("context_token") or ""),
                     timestamp=str(rec.get("timestamp") or now_local_iso()),
@@ -1795,7 +1939,11 @@ class BridgeDaemon:
 
                 msg_id = _derive_msg_id(msg)
                 state_snap = self.state_store.load()
-                if msg_id in seen_ids or StateStore.is_processed(state_snap, msg_id):
+                if (
+                    msg_id in seen_ids
+                    or self.inbound_adapter.is_in_flight(msg_id)
+                    or StateStore.is_processed(state_snap, msg_id)
+                ):
                     self.logger.info("Skipping duplicate msg_id=%s", msg_id)
                     continue
 
@@ -2039,54 +2187,16 @@ class BridgeDaemon:
         if len(group) == 1 and latest.approval_event is not None:
             payload["approval_event"] = latest.approval_event
 
-        with self._creds_lock:
-            default_wh = self.webhook_url
-            secrets = self._secrets
-
-        # Single front-desk routing: all inbound messages route to default_webhook_url (front-desk).
-        target_url = default_wh
-        route_name = "default"
-
+        route_name = self.inbound_backend if self.inbound_backend != "webhook" else "default"
         wh_t0 = time.monotonic()
-        try:
-            self._post_orca_webhook(payload, target_url=target_url)
-        except Exception as exc:
-            webhook_post_ms = (time.monotonic() - wh_t0) * 1000.0
-            redacted_err = redact_text(str(exc), secrets)
-            self._last_error = f"webhook: {redacted_err}"
-            dlq_path = write_dead_letter(
-                self.state_store.dead_letter_dir,
-                msg_id=latest.msg_id,
-                payload=payload,
-                error=redacted_err,
-            )
-            self.state_store.set_delivery_status(
-                [m.msg_id for m in group],
-                status="dead_letter",
-                dead_letter_path=str(dlq_path),
-            )
-            self.logger.error(
-                "Webhook delivery failed; wrote dead-letter msg_id=%s merged=%d "
-                "coalesce_ms=%.1f webhook_post_ms=%.1f path=%s err=%s",
-                latest.msg_id,
-                len(group),
-                coalesce_ms,
-                webhook_post_ms,
-                dlq_path,
-                redacted_err,
-            )
-            self._best_effort_owner_notice(
-                DEAD_LETTER_OWNER_NOTICE,
-                context_token=latest_ctx,
-                state=self.state_store.load(),
-            )
-            return False
-
-        webhook_post_ms = (time.monotonic() - wh_t0) * 1000.0
-        self.state_store.set_delivery_status(
-            [m.msg_id for m in group],
-            status="delivered",
+        ok = self.inbound_adapter.dispatch(
+            payload,
+            msg_ids=merged_ids,
+            context_token=latest_ctx,
         )
+        webhook_post_ms = (time.monotonic() - wh_t0) * 1000.0
+        if not ok:
+            return False
 
         if len(group) > 1:
             intervals_str = ",".join(
@@ -2232,123 +2342,127 @@ class BridgeDaemon:
         )
         outbox_path = self.state_store.outbox_socket_path
 
-        with OutboxServer(
-            socket_path=outbox_path,
-            handler=self.handle_outbox_request,
-            logger=self.logger,
-        ):
-            ilink_route = (
-                self.client.transport.route_label
-                if isinstance(self.client.transport, UrllibTransport)
-                else type(self.client.transport).__name__
-            )
-            webhook_route = (
-                self.webhook_transport.route_label
-                if isinstance(self.webhook_transport, UrllibTransport)
-                else type(self.webhook_transport).__name__
-            )
-            self.logger.info(
-                "wxclaw daemon started (poll_timeout=%.1fs, coalesce=%.2f/%.1fs, ilink=%s, webhook=%s, outbox=%s, inbox_root=%s)",
-                poll_timeout,
-                min(eff_window, DEFAULT_SHORT_COALESCE_WINDOW_SEC) if eff_window > 0 else 0.0,
-                eff_window,
-                ilink_route,
-                webhook_route,
-                outbox_path,
-                self.inbox_root,
-            )
-            current_timeout = poll_timeout
-            consecutive_failures = 0
-            failure_started_mono: float | None = None
-            network_alert_sent = False
+        try:
+            with OutboxServer(
+                socket_path=outbox_path,
+                handler=self.handle_outbox_request,
+                logger=self.logger,
+            ):
+                ilink_route = (
+                    self.client.transport.route_label
+                    if isinstance(self.client.transport, UrllibTransport)
+                    else type(self.client.transport).__name__
+                )
+                webhook_route = (
+                    self.webhook_transport.route_label
+                    if isinstance(self.webhook_transport, UrllibTransport)
+                    else type(self.webhook_transport).__name__
+                )
+                self.logger.info(
+                    "wxclaw daemon started (backend=%s, poll_timeout=%.1fs, coalesce=%.2f/%.1fs, ilink=%s, webhook=%s, outbox=%s, inbox_root=%s)",
+                    self.inbound_backend,
+                    poll_timeout,
+                    min(eff_window, DEFAULT_SHORT_COALESCE_WINDOW_SEC) if eff_window > 0 else 0.0,
+                    eff_window,
+                    ilink_route,
+                    webhook_route,
+                    outbox_path,
+                    self.inbox_root,
+                )
+                current_timeout = poll_timeout
+                consecutive_failures = 0
+                failure_started_mono: float | None = None
+                network_alert_sent = False
 
-            def _record_poll_failure(attempt_start_m: float, err_msg: str) -> None:
-                nonlocal consecutive_failures, failure_started_mono, network_alert_sent
-                consecutive_failures += 1
-                self._last_error = err_msg
-                now_m = self._mono_fn()
-                if failure_started_mono is None:
-                    failure_started_mono = attempt_start_m
-                if (
-                    not network_alert_sent
-                    and (now_m - failure_started_mono) > NETWORK_ALERT_THRESHOLD_SEC
-                ):
-                    network_alert_sent = True
-                    elapsed_s = int(now_m - failure_started_mono)
-                    self.network_alert_notifier(
-                        "wxclaw 网络连接持续异常",
-                        f"微信 ClawBot 轮询已持续失败 {elapsed_s}s（连续 {consecutive_failures} 次）：{err_msg[:120]}",
-                    )
-
-            while not stopper.is_set():
-                attempt_start_mono = self._mono_fn()
-                try:
-                    _, current_timeout = self.poll_once(
-                        poll_timeout=current_timeout,
-                        coalesce_window_sec=eff_window,
-                    )
-                    if network_alert_sent:
-                        network_alert_sent = False
+                def _record_poll_failure(attempt_start_m: float, err_msg: str) -> None:
+                    nonlocal consecutive_failures, failure_started_mono, network_alert_sent
+                    consecutive_failures += 1
+                    self._last_error = err_msg
+                    now_m = self._mono_fn()
+                    if failure_started_mono is None:
+                        failure_started_mono = attempt_start_m
+                    if (
+                        not network_alert_sent
+                        and (now_m - failure_started_mono) > NETWORK_ALERT_THRESHOLD_SEC
+                    ):
+                        network_alert_sent = True
+                        elapsed_s = int(now_m - failure_started_mono)
                         self.network_alert_notifier(
-                            "wxclaw 网络已恢复",
-                            "微信 ClawBot 长轮询连接已恢复正常。",
+                            "wxclaw 网络连接持续异常",
+                            f"微信 ClawBot 轮询已持续失败 {elapsed_s}s（连续 {consecutive_failures} 次）：{err_msg[:120]}",
                         )
-                    consecutive_failures = 0
-                    failure_started_mono = None
-                except SessionExpiredError as exc:
-                    consecutive_failures = 0
-                    failure_started_mono = None
-                    if self.reload_secrets_if_available():
-                        self.logger.info(
-                            "Reloaded refreshed credentials after errcode=-14; retrying immediately."
+
+                while not stopper.is_set():
+                    attempt_start_mono = self._mono_fn()
+                    try:
+                        _, current_timeout = self.poll_once(
+                            poll_timeout=current_timeout,
+                            coalesce_window_sec=eff_window,
                         )
-                        continue
-                    redacted_exp = redact_text(str(exc), self._secrets)
-                    self._last_error = redacted_exp
-                    self.logger.critical(
-                        "ALERT: %s — pausing polling for %ds to avoid token spam.",
-                        redacted_exp,
-                        int(self.session_expired_pause_sec),
-                    )
-                    self.session_expired_notifier()
-                    stopper.wait(self.session_expired_pause_sec)
-                    if not stopper.is_set():
-                        self.reload_secrets_if_available()
-                except ILinkApiError as exc:
-                    redacted_err = redact_text(str(exc), self._secrets)
-                    _record_poll_failure(attempt_start_mono, redacted_err)
-                    delay = min(30.0, float(2 ** min(consecutive_failures, 5)))
-                    self.logger.error(
-                        "iLink API error (failure #%d, backoff %.1fs): %s",
-                        consecutive_failures,
-                        delay,
-                        redacted_err,
-                    )
-                    stopper.wait(delay)
-                except TransportNetworkError as exc:
-                    redacted_err = redact_text(str(exc), self._secrets)
-                    _record_poll_failure(attempt_start_mono, redacted_err)
-                    delay = NETWORK_BACKOFF_SCHEDULE_SEC[
-                        min(consecutive_failures - 1, len(NETWORK_BACKOFF_SCHEDULE_SEC) - 1)
-                    ]
-                    self.logger.error(
-                        "Transient network error (failure #%d, backoff %.1fs): %s",
-                        consecutive_failures,
-                        delay,
-                        redacted_err,
-                    )
-                    stopper.wait(delay)
-                except Exception as exc:
-                    redacted_err = redact_text(str(exc), self._secrets)
-                    _record_poll_failure(attempt_start_mono, redacted_err)
-                    delay = min(30.0, float(2 ** min(consecutive_failures, 5)))
-                    self.logger.error(
-                        "Transient bridge error (failure #%d, backoff %.1fs): %s",
-                        consecutive_failures,
-                        delay,
-                        redacted_err,
-                    )
-                    stopper.wait(delay)
+                        if network_alert_sent:
+                            network_alert_sent = False
+                            self.network_alert_notifier(
+                                "wxclaw 网络已恢复",
+                                "微信 ClawBot 长轮询连接已恢复正常。",
+                            )
+                        consecutive_failures = 0
+                        failure_started_mono = None
+                    except SessionExpiredError as exc:
+                        consecutive_failures = 0
+                        failure_started_mono = None
+                        if self.reload_secrets_if_available():
+                            self.logger.info(
+                                "Reloaded refreshed credentials after errcode=-14; retrying immediately."
+                            )
+                            continue
+                        redacted_exp = redact_text(str(exc), self._secrets)
+                        self._last_error = redacted_exp
+                        self.logger.critical(
+                            "ALERT: %s — pausing polling for %ds to avoid token spam.",
+                            redacted_exp,
+                            int(self.session_expired_pause_sec),
+                        )
+                        self.session_expired_notifier()
+                        stopper.wait(self.session_expired_pause_sec)
+                        if not stopper.is_set():
+                            self.reload_secrets_if_available()
+                    except ILinkApiError as exc:
+                        redacted_err = redact_text(str(exc), self._secrets)
+                        _record_poll_failure(attempt_start_mono, redacted_err)
+                        delay = min(30.0, float(2 ** min(consecutive_failures, 5)))
+                        self.logger.error(
+                            "iLink API error (failure #%d, backoff %.1fs): %s",
+                            consecutive_failures,
+                            delay,
+                            redacted_err,
+                        )
+                        stopper.wait(delay)
+                    except TransportNetworkError as exc:
+                        redacted_err = redact_text(str(exc), self._secrets)
+                        _record_poll_failure(attempt_start_mono, redacted_err)
+                        delay = NETWORK_BACKOFF_SCHEDULE_SEC[
+                            min(consecutive_failures - 1, len(NETWORK_BACKOFF_SCHEDULE_SEC) - 1)
+                        ]
+                        self.logger.error(
+                            "Transient network error (failure #%d, backoff %.1fs): %s",
+                            consecutive_failures,
+                            delay,
+                            redacted_err,
+                        )
+                        stopper.wait(delay)
+                    except Exception as exc:
+                        redacted_err = redact_text(str(exc), self._secrets)
+                        _record_poll_failure(attempt_start_mono, redacted_err)
+                        delay = min(30.0, float(2 ** min(consecutive_failures, 5)))
+                        self.logger.error(
+                            "Transient bridge error (failure #%d, backoff %.1fs): %s",
+                            consecutive_failures,
+                            delay,
+                            redacted_err,
+                        )
+                        stopper.wait(delay)
+        finally:
+            self.inbound_adapter.close()
 
         self.logger.info("wxclaw daemon stopped cleanly.")
         return 0
@@ -2368,6 +2482,7 @@ class BridgeDaemon:
                     poll_timeout=poll_timeout,
                     coalesce_window_sec=eff_window,
                 )
+                self.inbound_adapter.wait_idle()
                 self.logger.info("Poll cycle complete (--once): dispatched=%d", dispatched)
                 return 0
             except SessionExpiredError as exc:
@@ -2377,6 +2492,7 @@ class BridgeDaemon:
                             poll_timeout=poll_timeout,
                             coalesce_window_sec=eff_window,
                         )
+                        self.inbound_adapter.wait_idle()
                         self.logger.info(
                             "Poll cycle recovered with reloaded credentials (--once): dispatched=%d",
                             dispatched,
@@ -2394,12 +2510,17 @@ class BridgeDaemon:
                 self._last_error = redacted_err
                 self.logger.error("Poll cycle failed: %s", redacted_err)
                 return 1
+            finally:
+                self.inbound_adapter.close()
 
-        return self.run_forever(
-            poll_timeout=poll_timeout,
-            coalesce_window_sec=coalesce_window_sec,
-            stop_event=stop_event,
-        )
+        try:
+            return self.run_forever(
+                poll_timeout=poll_timeout,
+                coalesce_window_sec=coalesce_window_sec,
+                stop_event=stop_event,
+            )
+        finally:
+            self.inbound_adapter.close()
 
 
 def dispatch_outbound(

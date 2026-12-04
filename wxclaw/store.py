@@ -11,7 +11,7 @@ import re
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +33,10 @@ MAX_OUTBOUND_HISTORY = 100
 OUTBOUND_PREVIEW_MAX_CHARS = 300
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
-TERMINAL_MESSAGE_STATUSES = frozenset({"delivered", "dead_letter", "unsupported", "empty"})
+TERMINAL_MESSAGE_STATUSES = frozenset(
+    {"delivered", "queued", "dead_letter", "unsupported", "empty"}
+)
+FULL_TEXT_RETENTION_STATUSES = frozenset({"pending", "processing", "queued"})
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
@@ -90,12 +93,26 @@ CREATE TABLE IF NOT EXISTS outbound_history (
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_sent_at ON outbound_history(sent_at);
 CREATE INDEX IF NOT EXISTS idx_outbound_from_bot ON outbound_history(from_bot);
+CREATE INDEX IF NOT EXISTS idx_outbound_reply_to ON outbound_history(in_reply_to_msg_id);
 
 CREATE TABLE IF NOT EXISTS outbound_ref_ids (
     ref_id TEXT PRIMARY KEY,
     outbound_seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_ref_seq ON outbound_ref_ids(outbound_seq);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    thread_key TEXT PRIMARY KEY,
+    backend TEXT NOT NULL,
+    preset TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    last_msg_id TEXT NOT NULL DEFAULT '',
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated ON agent_sessions(updated_at DESC);
 """
 
 
@@ -864,6 +881,8 @@ class StateStore:
         *,
         status: str,
         dead_letter_path: str = "",
+        text: str | None = None,
+        inbox_dir: str = "",
     ) -> None:
         """Incremental WAL status update for one or more inbound message IDs."""
         clean_ids = [str(m).strip() for m in msg_ids if str(m).strip()]
@@ -884,11 +903,16 @@ class StateStore:
                             rec = json.loads(str(row["payload_json"]))
                             if isinstance(rec, dict):
                                 rec["status"] = status
-                                if status != "pending":
+                                if status in FULL_TEXT_RETENTION_STATUSES:
+                                    if text is not None:
+                                        rec["text"] = text
+                                else:
                                     rec.pop("text", None)
+                                if inbox_dir:
+                                    rec["inbox_dir"] = inbox_dir
                                 if dead_letter_path:
                                     rec["dead_letter_path"] = dead_letter_path
-                                elif status == "delivered":
+                                elif status in {"delivered", "queued"}:
                                     rec.pop("dead_letter_path", None)
                                 conn.execute(
                                     "UPDATE messages SET status = ?, payload_json = ? WHERE msg_id = ?",
@@ -931,6 +955,7 @@ class StateStore:
         text: str = "",
         file_names: Sequence[str] = (),
         sent_at: str = "",
+        thread_key: str = "",
     ) -> dict[str, Any]:
         """Incremental single-row WAL append into `outbound_history` (cap 100) + `outbound_ref_ids`."""
         record = self._build_outbound_entry(
@@ -943,9 +968,11 @@ class StateStore:
             text=text,
             file_names=file_names,
             sent_at=sent_at,
+            thread_key=thread_key,
         )
         cids = list(record["client_ids"])
         sids = list(record["server_message_ids"])
+        reply_mid = str(record["in_reply_to_msg_id"] or "").strip()
         with self._file_lock():
             self._maybe_migrate_legacy_json()
             conn = self._open_sqlite_conn()
@@ -978,6 +1005,46 @@ class StateStore:
                             (ref_id, seq_id),
                         )
 
+                    if reply_mid:
+                        target_mid = reply_mid
+                        msg_row = conn.execute(
+                            "SELECT msg_id, status, payload_json FROM messages WHERE msg_id = ?",
+                            (reply_mid,),
+                        ).fetchone()
+                        if msg_row is None:
+                            alt_row = conn.execute(
+                                "SELECT msg_id FROM message_alt_ids WHERE alt_id = ?",
+                                (reply_mid,),
+                            ).fetchone()
+                            if alt_row is not None:
+                                target_mid = str(alt_row["msg_id"])
+                                msg_row = conn.execute(
+                                    "SELECT msg_id, status, payload_json FROM messages WHERE msg_id = ?",
+                                    (target_mid,),
+                                ).fetchone()
+                        if msg_row is not None:
+                            try:
+                                mrec = json.loads(str(msg_row["payload_json"]))
+                            except json.JSONDecodeError:
+                                mrec = None
+                            if isinstance(mrec, dict):
+                                mrec["replied"] = True
+                                mrec["replied_at"] = record["sent_at"]
+                                new_status = str(msg_row["status"] or "delivered")
+                                if new_status == "queued":
+                                    new_status = "delivered"
+                                    mrec["status"] = "delivered"
+                                    mrec.pop("text", None)
+                                conn.execute(
+                                    "UPDATE messages SET status = ?, payload_json = ? WHERE msg_id = ?",
+                                    (new_status, json.dumps(mrec, ensure_ascii=False), target_mid),
+                                )
+                                if new_status in TERMINAL_MESSAGE_STATUSES:
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO processed_ids(msg_id) VALUES(?)",
+                                        (target_mid,),
+                                    )
+
                     conn.execute(
                         """
                         DELETE FROM outbound_ref_ids WHERE outbound_seq NOT IN (
@@ -1006,6 +1073,244 @@ class StateStore:
                 conn.close()
             _enforce_db_permissions(self.state_path)
         return record
+
+    def replied_msg_ids(self, msg_ids: Sequence[str]) -> set[str]:
+        """Return subset of `msg_ids` that already have an outbound reply recorded in `state.db`."""
+        clean_ids = [str(m).strip() for m in msg_ids if str(m).strip()]
+        if not clean_ids:
+            return set()
+        found: set[str] = set()
+        with self._lock:
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return set()
+            conn = self._open_sqlite_conn()
+            try:
+                placeholders = ",".join("?" for _ in clean_ids)
+                out_rows = conn.execute(
+                    f"SELECT DISTINCT in_reply_to_msg_id FROM outbound_history WHERE in_reply_to_msg_id IN ({placeholders})",
+                    tuple(clean_ids),
+                ).fetchall()
+                for r in out_rows:
+                    val = str(r["in_reply_to_msg_id"]).strip()
+                    if val:
+                        found.add(val)
+
+                msg_rows = conn.execute(
+                    f"SELECT msg_id, payload_json FROM messages WHERE msg_id IN ({placeholders})",
+                    tuple(clean_ids),
+                ).fetchall()
+                for r in msg_rows:
+                    try:
+                        parsed = json.loads(str(r["payload_json"]))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("replied") is True:
+                        found.add(str(r["msg_id"]))
+            finally:
+                conn.close()
+        return found
+
+    def has_reply_for_msg(self, msg_id: str, extra_msg_ids: Sequence[str] = ()) -> bool:
+        """Return True if `msg_id` (or any merged `extra_msg_ids`) has already been replied to."""
+        candidates = [str(x).strip() for x in (msg_id, *extra_msg_ids) if str(x).strip()]
+        return bool(self.replied_msg_ids(candidates))
+
+    # ------------------------------------------------------------------
+    # Phase 2: Multi-turn CLI `agent_sessions` CRUD helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_agent_session(row: sqlite3.Row) -> dict[str, Any]:
+        raw_meta = str(row["meta_json"] or "{}")
+        try:
+            parsed_meta = json.loads(raw_meta)
+            meta = parsed_meta if isinstance(parsed_meta, dict) else {}
+        except json.JSONDecodeError:
+            meta = {}
+        return {
+            "thread_key": str(row["thread_key"]),
+            "backend": str(row["backend"]),
+            "preset": str(row["preset"] or ""),
+            "session_id": str(row["session_id"] or ""),
+            "cwd": str(row["cwd"] or ""),
+            "last_msg_id": str(row["last_msg_id"] or ""),
+            "turn_count": int(row["turn_count"] or 0),
+            "updated_at": str(row["updated_at"] or ""),
+            "meta": meta,
+            "meta_json": raw_meta,
+        }
+
+    def get_agent_session(self, thread_key: str = "default") -> dict[str, Any] | None:
+        """Return stored `agent_sessions` record for `thread_key`, or `None`."""
+        clean_key = (thread_key or "default").strip() or "default"
+        with self._lock:
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return None
+            conn = self._open_sqlite_conn()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM agent_sessions WHERE thread_key = ?",
+                    (clean_key,),
+                ).fetchone()
+                return self._row_to_agent_session(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def upsert_agent_session(
+        self,
+        *,
+        thread_key: str = "default",
+        backend: str = "command",
+        preset: str = "",
+        session_id: str | None = None,
+        cwd: str | None = None,
+        last_msg_id: str | None = None,
+        turn_count: int | None = None,
+        updated_at: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert or update a multi-turn CLI session record in `agent_sessions`."""
+        clean_key = (thread_key or "default").strip() or "default"
+        clean_backend = (backend or "command").strip() or "command"
+        clean_preset = (preset or "").strip()
+        ts = (updated_at or "").strip() or now_local_iso()
+
+        with self._file_lock():
+            self._maybe_migrate_legacy_json()
+            conn = self._open_sqlite_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    existing_row = conn.execute(
+                        "SELECT * FROM agent_sessions WHERE thread_key = ?",
+                        (clean_key,),
+                    ).fetchone()
+                    existing = (
+                        self._row_to_agent_session(existing_row)
+                        if existing_row is not None
+                        else None
+                    )
+
+                    eff_session_id = (
+                        str(session_id).strip()
+                        if session_id is not None
+                        else (existing["session_id"] if existing else "")
+                    )
+                    eff_cwd = (
+                        str(cwd).strip()
+                        if cwd is not None
+                        else (existing["cwd"] if existing else "")
+                    )
+                    eff_last_msg = (
+                        str(last_msg_id).strip()
+                        if last_msg_id is not None
+                        else (existing["last_msg_id"] if existing else "")
+                    )
+                    if turn_count is not None:
+                        eff_turns = max(0, int(turn_count))
+                    else:
+                        eff_turns = (existing["turn_count"] if existing else 0) + 1
+
+                    if meta is not None:
+                        eff_meta_dict = dict(meta)
+                    elif existing is not None:
+                        eff_meta_dict = dict(existing["meta"])
+                    else:
+                        eff_meta_dict = {}
+                    eff_meta_json = json.dumps(eff_meta_dict, ensure_ascii=False)
+
+                    conn.execute(
+                        """
+                        INSERT INTO agent_sessions(
+                            thread_key, backend, preset, session_id, cwd, last_msg_id, turn_count, updated_at, meta_json
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(thread_key) DO UPDATE SET
+                            backend=excluded.backend,
+                            preset=excluded.preset,
+                            session_id=excluded.session_id,
+                            cwd=excluded.cwd,
+                            last_msg_id=excluded.last_msg_id,
+                            turn_count=excluded.turn_count,
+                            updated_at=excluded.updated_at,
+                            meta_json=excluded.meta_json
+                        """,
+                        (
+                            clean_key,
+                            clean_backend,
+                            clean_preset,
+                            eff_session_id,
+                            eff_cwd,
+                            eff_last_msg,
+                            eff_turns,
+                            ts,
+                            eff_meta_json,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM agent_sessions WHERE thread_key = ?",
+                        (clean_key,),
+                    ).fetchone()
+                    conn.execute("COMMIT;")
+                    assert row is not None
+                    out = self._row_to_agent_session(row)
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+            finally:
+                conn.close()
+            _enforce_db_permissions(self.state_path)
+        return out
+
+    def list_agent_sessions(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """List stored multi-turn `agent_sessions` ordered by `updated_at DESC`."""
+        with self._lock:
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return []
+            conn = self._open_sqlite_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM agent_sessions ORDER BY updated_at DESC, thread_key ASC LIMIT ?",
+                    (max(0, int(limit)),),
+                ).fetchall()
+                return [self._row_to_agent_session(r) for r in rows]
+            finally:
+                conn.close()
+
+    def reset_agent_session(
+        self,
+        thread_key: str = "default",
+        *,
+        reset_all: bool = False,
+    ) -> int:
+        """Delete `thread_key` (or all rows if `reset_all=True`) from `agent_sessions`; returns deleted row count."""
+        clean_key = (thread_key or "default").strip() or "default"
+        with self._file_lock():
+            self._maybe_migrate_legacy_json()
+            if not self.state_path.is_file() or self.state_path.stat().st_size == 0:
+                return 0
+            conn = self._open_sqlite_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if reset_all:
+                        cur = conn.execute("DELETE FROM agent_sessions;")
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM agent_sessions WHERE thread_key = ?",
+                            (clean_key,),
+                        )
+                    removed = int(cur.rowcount or 0)
+                    conn.execute("COMMIT;")
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+            finally:
+                conn.close()
+            _enforce_db_permissions(self.state_path)
+        return removed
 
     # ------------------------------------------------------------------
     # Static helpers on BridgeState (100% backward-compatible API)
@@ -1062,7 +1367,7 @@ class StateStore:
             entry["ref_ids"] = [str(x).strip() for x in ref_ids if str(x).strip()]
         if has_ref_signal:
             entry["has_ref_signal"] = True
-        if status == "pending":
+        if status in FULL_TEXT_RETENTION_STATUSES:
             entry["text"] = text
         return entry
 
@@ -1078,6 +1383,7 @@ class StateStore:
         text: str = "",
         file_names: Sequence[str] = (),
         sent_at: str = "",
+        thread_key: str = "",
     ) -> dict[str, Any]:
         raw_preview = _normalize_quote_ws(text)
         if not raw_preview and file_names:
@@ -1101,7 +1407,7 @@ class StateStore:
             if s and s != "0" and s not in clean_server_ids:
                 clean_server_ids.append(s)
 
-        return {
+        entry_out: dict[str, Any] = {
             "sent_at": sent_at or now_local_iso(),
             "in_reply_to_msg_id": str(in_reply_to_msg_id or "").strip(),
             "client_ids": clean_client_ids,
@@ -1111,6 +1417,10 @@ class StateStore:
             "task_title": str(task_title or "").strip(),
             "text_preview": preview,
         }
+        clean_thread_key = str(thread_key or "").strip()
+        if clean_thread_key:
+            entry_out["thread_key"] = clean_thread_key
+        return entry_out
 
     @staticmethod
     def is_processed(state: BridgeState, msg_id: str) -> bool:
@@ -1124,7 +1434,7 @@ class StateStore:
     @staticmethod
     def get_pending_record(state: BridgeState, msg_id: str) -> dict[str, Any] | None:
         rec = state.messages.get(msg_id)
-        if isinstance(rec, dict) and rec.get("status") == "pending":
+        if isinstance(rec, dict) and rec.get("status") in {"pending", "processing"}:
             return rec
         return None
 
@@ -1196,11 +1506,11 @@ class StateStore:
         rec = state.messages.get(msg_id)
         if isinstance(rec, dict):
             rec["status"] = status
-            if status != "pending":
+            if status not in FULL_TEXT_RETENTION_STATUSES:
                 rec.pop("text", None)
             if dead_letter_path:
                 rec["dead_letter_path"] = dead_letter_path
-            elif status == "delivered":
+            elif status in {"delivered", "queued"}:
                 rec.pop("dead_letter_path", None)
         if status in TERMINAL_MESSAGE_STATUSES and msg_id not in state.processed_ids:
             state.processed_ids.append(msg_id)
@@ -1255,6 +1565,7 @@ class StateStore:
         text: str = "",
         file_names: Sequence[str] = (),
         sent_at: str = "",
+        thread_key: str = "",
     ) -> dict[str, Any]:
         """Append a bounded (cap 100) outbound ledger entry for quote-routing & anti-crosstalk."""
         record = StateStore._build_outbound_entry(
@@ -1267,6 +1578,7 @@ class StateStore:
             text=text,
             file_names=file_names,
             sent_at=sent_at,
+            thread_key=thread_key,
         )
         state.outbound_history.append(record)
         if len(state.outbound_history) > MAX_OUTBOUND_HISTORY:
@@ -1399,22 +1711,36 @@ class StateStore:
         return summaries
 
     @staticmethod
-    def list_inbox(state: BridgeState, limit: int = 20) -> list[dict[str, Any]]:
+    def list_inbox(
+        state: BridgeState,
+        limit: int = 20,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return recent inbound message summaries (newest first, omitting context_token)."""
+        want_status = (status or "").strip().lower()
         items = list(state.messages.values())
         items.reverse()
         out: list[dict[str, Any]] = []
-        for rec in items[: max(0, limit)]:
-            out.append(
-                {
-                    "msg_id": rec.get("msg_id", ""),
-                    "sender_id": rec.get("sender_id", ""),
-                    "timestamp": rec.get("timestamp", ""),
-                    "status": rec.get("status", "delivered"),
-                    "text_preview": rec.get("text_preview", ""),
-                    "media_paths": list(rec.get("media_paths") or []),
-                }
-            )
+        for rec in items:
+            rec_status = str(rec.get("status", "delivered"))
+            if want_status and rec_status.lower() != want_status:
+                continue
+            item: dict[str, Any] = {
+                "msg_id": rec.get("msg_id", ""),
+                "sender_id": rec.get("sender_id", ""),
+                "timestamp": rec.get("timestamp", ""),
+                "status": rec_status,
+                "text_preview": rec.get("text_preview", ""),
+                "media_paths": list(rec.get("media_paths") or []),
+            }
+            if rec.get("inbox_dir"):
+                item["inbox_dir"] = rec["inbox_dir"]
+            if "text" in rec and rec_status in FULL_TEXT_RETENTION_STATUSES:
+                item["text"] = rec["text"]
+            out.append(item)
+            if len(out) >= max(0, limit):
+                break
         return out
 
 

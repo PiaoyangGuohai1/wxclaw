@@ -28,3 +28,24 @@ allowed_upload_dirs = ["~/Workspace", "/tmp", "/private/tmp"]
 denied_upload_dirs = ["~/Workspace/Private"]
 allowed_text_dirs = ["~/Workspace", "/tmp", "/private/tmp"]
 denied_text_dirs = ["~/Workspace/Private"]
+
+# Inbound dispatch adapter:
+# - "webhook" (default): Orca multi-bot Webhook (recommended) or any HTTP JSON endpoint
+# - "command": Standalone local AI CLI ("claude" | "codex" | "gemini" | "agy" | "opencode" or custom command_argv)
+# - "inbox": Zero-process local SQLite pull queue (wxclaw inbox --status queued --json)
+[inbound]
+backend = "webhook"
+
+# Optional custom HTTP Webhook auth & HMAC-SHA256 signing (secrets stored in Layer 3, NEVER plaintext here!):
+#   wxclaw set-webhook --target auth-token
+#   wxclaw set-webhook --target hmac-secret
+# webhook_auth_header = "Authorization"
+# webhook_hmac = false
+
+# Standalone CLI backend options (used when backend = "command"):
+# command_preset = "claude"
+# command_argv = ["claude", "-p", "--output-format", "json", "{prompt}"]
+# command_cwd = "~/Workspace"
+# command_timeout_sec = 180.0
+# command_reply_mode = "auto_stdout"   # "auto_stdout" (dedup-aware) | "self_reply"
+# command_inject_guard = true          # Injects WXCLAW_GATE_ENFORCE=1 + WXCLAW_INBOUND_MSG_ID

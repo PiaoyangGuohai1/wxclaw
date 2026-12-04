@@ -54,14 +54,20 @@ def resolve_gopass_bin(
 ACCOUNT_CREDENTIALS = "credentials-json"
 ACCOUNT_WEBHOOK = "orca-webhook-url"
 ACCOUNT_WORK_WEBHOOK = "orca-work-webhook-url"
+ACCOUNT_WEBHOOK_AUTH_TOKEN = "webhook-auth-token"
+ACCOUNT_WEBHOOK_HMAC_SECRET = "webhook-hmac-secret"
 
 CREDENTIALS_GOPASS_ENTRY = f"{DEFAULT_GOPASS_PREFIX}/{ACCOUNT_CREDENTIALS}"
 WEBHOOK_GOPASS_ENTRY = f"{DEFAULT_GOPASS_PREFIX}/{ACCOUNT_WEBHOOK}"
 WORK_WEBHOOK_GOPASS_ENTRY = f"{DEFAULT_GOPASS_PREFIX}/{ACCOUNT_WORK_WEBHOOK}"
+WEBHOOK_AUTH_TOKEN_GOPASS_ENTRY = f"{DEFAULT_GOPASS_PREFIX}/{ACCOUNT_WEBHOOK_AUTH_TOKEN}"
+WEBHOOK_HMAC_SECRET_GOPASS_ENTRY = f"{DEFAULT_GOPASS_PREFIX}/{ACCOUNT_WEBHOOK_HMAC_SECRET}"
 
 ENV_CREDENTIALS_JSON = "WXCLAW_CREDENTIALS_JSON"
 ENV_WEBHOOK_URL = "WXCLAW_ORCA_WEBHOOK_URL"
 ENV_WORK_WEBHOOK_URL = "WXCLAW_ORCA_WORK_WEBHOOK_URL"
+ENV_WEBHOOK_AUTH_TOKEN = "WXCLAW_WEBHOOK_AUTH_TOKEN"
+ENV_WEBHOOK_HMAC_SECRET = "WXCLAW_WEBHOOK_HMAC_SECRET"
 
 WEBHOOK_ACCOUNT_SLOTS = {
     "default": ACCOUNT_WEBHOOK,
@@ -78,7 +84,7 @@ _ENVFILE_LOCK = threading.RLock()
 
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=@:]+", re.IGNORECASE)
 _JSON_SECRET_RE = re.compile(
-    r'("(?:bot_token|orca_webhook_url|orca_work_webhook_url|webhook_url|aes_key|aeskey)"\s*:\s*")([^"]*)(")',
+    r'("(?:bot_token|orca_webhook_url|orca_work_webhook_url|webhook_url|webhook_auth_token|webhook_hmac_secret|aes_key|aeskey)"\s*:\s*")([^"]*)(")',
     re.IGNORECASE,
 )
 _QUERY_SECRET_RE = re.compile(
@@ -326,6 +332,14 @@ class SecretStore(Protocol):
 
     def has_webhook_url(self, *, target: str = "default") -> bool: ...
 
+    def load_optional_webhook_auth_token(self) -> str | None: ...
+
+    def save_webhook_auth_token(self, raw_token: str) -> str: ...
+
+    def load_optional_webhook_hmac_secret(self) -> str | None: ...
+
+    def save_webhook_hmac_secret(self, raw_secret: str) -> str: ...
+
     def load_daemon_secrets(self) -> tuple[Credentials, str]: ...
 
     def load_all_daemon_secrets(self) -> tuple[Credentials, str, str | None]: ...
@@ -402,6 +416,35 @@ class _BaseSecretStore:
             return True
         except SecretStoreError:
             return False
+
+    @staticmethod
+    def _validate_header_secret(raw: str, *, label: str) -> str:
+        cleaned = _strip_outer_quotes(raw.strip(_STRIP_CHARS))
+        if not cleaned:
+            raise SecretStoreError(f"Empty {label}")
+        if any(ch in {"\r", "\n"} or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise SecretStoreError(f"Invalid {label}: contains newline or control characters")
+        return cleaned
+
+    def load_optional_webhook_auth_token(self) -> str | None:
+        raw, _ = self._read_raw_secret(ACCOUNT_WEBHOOK_AUTH_TOKEN)
+        if not raw:
+            return None
+        return self._validate_header_secret(raw, label="webhook auth token")
+
+    def save_webhook_auth_token(self, raw_token: str) -> str:
+        validated = self._validate_header_secret(raw_token, label="webhook auth token")
+        return self._write_raw_secret(ACCOUNT_WEBHOOK_AUTH_TOKEN, validated)
+
+    def load_optional_webhook_hmac_secret(self) -> str | None:
+        raw, _ = self._read_raw_secret(ACCOUNT_WEBHOOK_HMAC_SECRET)
+        if not raw:
+            return None
+        return self._validate_header_secret(raw, label="webhook HMAC secret")
+
+    def save_webhook_hmac_secret(self, raw_secret: str) -> str:
+        validated = self._validate_header_secret(raw_secret, label="webhook HMAC secret")
+        return self._write_raw_secret(ACCOUNT_WEBHOOK_HMAC_SECRET, validated)
 
     def load_daemon_secrets(self) -> tuple[Credentials, str]:
         """Sequentially load credentials then default Orca webhook URL into memory."""
@@ -544,7 +587,13 @@ class KeychainStore(_BaseSecretStore):
 
     def delete_all_secrets(self) -> list[str]:
         removed: list[str] = []
-        for slot in (ACCOUNT_CREDENTIALS, ACCOUNT_WEBHOOK, ACCOUNT_WORK_WEBHOOK):
+        for slot in (
+            ACCOUNT_CREDENTIALS,
+            ACCOUNT_WEBHOOK,
+            ACCOUNT_WORK_WEBHOOK,
+            ACCOUNT_WEBHOOK_AUTH_TOKEN,
+            ACCOUNT_WEBHOOK_HMAC_SECRET,
+        ):
             try:
                 proc = self._runner(
                     [self.security_bin, "delete-generic-password", "-s", self.service, "-a", slot],
@@ -677,6 +726,8 @@ class EnvSecretStore(_BaseSecretStore):
         ACCOUNT_CREDENTIALS: ENV_CREDENTIALS_JSON,
         ACCOUNT_WEBHOOK: ENV_WEBHOOK_URL,
         ACCOUNT_WORK_WEBHOOK: ENV_WORK_WEBHOOK_URL,
+        ACCOUNT_WEBHOOK_AUTH_TOKEN: ENV_WEBHOOK_AUTH_TOKEN,
+        ACCOUNT_WEBHOOK_HMAC_SECRET: ENV_WEBHOOK_HMAC_SECRET,
     }
 
     def __init__(
@@ -796,7 +847,13 @@ class EnvSecretStore(_BaseSecretStore):
 def _has_explicit_secret_env(env: Mapping[str, str]) -> bool:
     return any(
         bool((env.get(k) or "").strip())
-        for k in (ENV_CREDENTIALS_JSON, ENV_WEBHOOK_URL, ENV_WORK_WEBHOOK_URL)
+        for k in (
+            ENV_CREDENTIALS_JSON,
+            ENV_WEBHOOK_URL,
+            ENV_WORK_WEBHOOK_URL,
+            ENV_WEBHOOK_AUTH_TOKEN,
+            ENV_WEBHOOK_HMAC_SECRET,
+        )
     )
 
 

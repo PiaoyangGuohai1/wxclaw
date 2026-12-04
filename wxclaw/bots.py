@@ -37,8 +37,8 @@ class BotLifecycleError(ValueError):
 class BotProfile:
     slug: str
     display: str
-    orca_target: str
-    auto_header: bool
+    orca_target: str = ""
+    auto_header: bool = False
     aliases: tuple[str, ...] = ()
     role: str = "specialist"
     route: str = ""
@@ -184,7 +184,9 @@ def _merge_bot_entry(
         auto_header = role != "front"
 
     if "aliases" in raw_entry:
-        raw_aliases = raw_entry.get("aliases") or ()
+        raw_aliases = raw_entry.get("aliases")
+        if raw_aliases is None:
+            raw_aliases = []
         if not isinstance(raw_aliases, list):
             raise ValueError(f"Bot '{clean_slug}' aliases in bots.json must be a list")
         aliases = tuple(str(a).strip() for a in raw_aliases if str(a).strip())
@@ -334,8 +336,8 @@ def resolve_bot(raw: str, *, config_path: Path | None = None) -> BotProfile:
         if (
             candidate == profile.display
             or cand_lower == profile.display.lower()
-            or cand_lower == profile.orca_target.lower()
-            or cand_lower == profile.orca_name.lower()
+            or (profile.orca_target and cand_lower == profile.orca_target.lower())
+            or (profile.orca_name and cand_lower == profile.orca_name.lower())
         ):
             return profile
         for alias in profile.aliases:
@@ -381,9 +383,30 @@ def render_starter_bots_json(
     front_display: str = "",
     front_soul_path: str = "",
     mode: str = "multi",
+    standalone: bool = False,
 ) -> str:
-    """Render starter `~/.config/wxclaw/bots.json` for Mode 1 (`single`) or Mode 2 (`multi`)."""
+    """Render starter `~/.config/wxclaw/bots.json` for Mode 1 (`single`), Mode 2 (`multi`), or standalone CLI."""
     clean_front_orca = front_orca_name.strip()
+    if standalone and not clean_front_orca:
+        slug = (front_slug or "front").strip().lower()
+        disp = front_display.strip() or "Assistant"
+        front_entry: dict[str, Any] = {
+            "display": disp,
+            "orca_target": "",
+            "role": "front",
+            "auto_header": False,
+            "aliases": [],
+        }
+        if front_soul_path.strip():
+            front_entry["soul_path"] = front_soul_path.strip()
+        payload = {
+            "replace_defaults": True,
+            "mode": "single",
+            "front_bot": slug,
+            "bots": {slug: front_entry},
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
     if clean_front_orca:
         slug = (front_slug or "front").strip().lower()
         target = normalize_orca_target(clean_front_orca)
@@ -453,9 +476,10 @@ def render_managed_soul_block(
     ]
 
     if is_single_mode:
+        target_note = f", target `{bot.orca_target}`" if bot.orca_target else ""
         lines.extend(
             [
-                f"- **Mode**: Single-Bot Direct Mode (`--from-bot {bot.slug}`, target `{bot.orca_target}`).",
+                f"- **Mode**: Single-Bot Direct Mode (`--from-bot {bot.slug}`{target_note}).",
                 f"1. **Safe Outbound Reply**: Reply to the bound owner via `wxclaw reply <msg_id> --from-bot {bot.slug} --text-stdin <<'WXEOF'` (or `wxclaw send --from-bot {bot.slug} ...` for proactive updates). Never interpolate untrusted text into `--text '...'`. WeChat renders plain text only; for outputs >1500 chars, send a short summary plus `--file`.",
             ]
         )
@@ -651,7 +675,7 @@ def add_or_update_bot(
     bots_path: Path,
     *,
     slug: str,
-    orca_name: str,
+    orca_name: str = "",
     display: str = "",
     aliases: tuple[str, ...] = (),
     role: str = "specialist",
@@ -669,9 +693,14 @@ def add_or_update_bot(
     if clean_role not in {"front", "specialist"}:
         raise BotLifecycleError(f"Invalid role {role!r} (expected 'front' or 'specialist')")
 
-    target = normalize_orca_target(orca_name)
-    oname = target[4:]
-    eff_display = (display or "").strip() or oname
+    clean_orca_raw = (orca_name or "").strip()
+    if clean_orca_raw:
+        target = normalize_orca_target(clean_orca_raw)
+        oname = target[4:]
+    else:
+        target = ""
+        oname = ""
+    eff_display = (display or "").strip() or oname or clean_slug
 
     existing_file = Path(bots_path).expanduser()
     if existing_file.is_file():

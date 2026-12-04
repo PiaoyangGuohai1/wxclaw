@@ -37,5 +37,16 @@ def _isolate_wxclaw_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         "WXCLAW_CREDENTIALS_JSON",
         "WXCLAW_ORCA_WEBHOOK_URL",
         "WXCLAW_ORCA_WORK_WEBHOOK_URL",
+        "WXCLAW_WEBHOOK_AUTH_TOKEN",
+        "WXCLAW_WEBHOOK_HMAC_SECRET",
+        "WXCLAW_INBOUND_BACKEND",
+        "WXCLAW_INBOUND_WEBHOOK_AUTH_HEADER",
+        "WXCLAW_INBOUND_WEBHOOK_HMAC",
+        "WXCLAW_INBOUND_COMMAND_PRESET",
+        "WXCLAW_INBOUND_COMMAND_ARGV",
+        "WXCLAW_INBOUND_COMMAND_CWD",
+        "WXCLAW_INBOUND_COMMAND_TIMEOUT_SEC",
+        "WXCLAW_INBOUND_COMMAND_REPLY_MODE",
+        "WXCLAW_INBOUND_COMMAND_INJECT_GUARD",
     ):
         monkeypatch.delenv(var, raising=False)
