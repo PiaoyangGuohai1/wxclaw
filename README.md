@@ -54,6 +54,10 @@ flowchart LR
 | **`command`** *(standalone CLI)* | Running `claude`, `codex`, `gemini`, `agy`, `opencode`, or custom `command_argv` directly without Orca | Native `--resume` / `exec resume` (`claude`/`codex`/`agy`/`opencode`) + rolling summary fallback in SQLite `agent_sessions`, `/new` & `/reset` commands, quote-to-thread routing, non-blocking per-`thread_key` serial worker queue, periodic WeChat `typing` heartbeat, strict `shell=False` single-pass placeholder expansion, and automatic `WXCLAW_GATE_ENFORCE=1` injection. |
 | **`inbox`** *(local pull queue)* | Cron jobs, custom scripts, or air-gapped local consumers | Writes decrypted text + `media_paths` into `state.db` (`status="queued"`); pull via `wxclaw inbox --status queued --json` and answer via `wxclaw reply`. |
 
+> **Which backend should I pick?**
+> - **Best for a long-term Personal Agent: `wxclaw` + [Orca](https://github.com/stablyai/orca) (`backend = "webhook"`, default)** — Reuses your existing signed-in local CLI subscriptions (`claude`, `codex` via ChatGPT Plus/Pro, `agy`, etc.) with **zero API keys**, while adding what bare coding CLIs lack: **structured personal memory (`SOUL.md` / `MEMORY.md` with role isolation), parallel multi-topic sub-chats without serial queue blocking, and a desktop `Items` / `Needs you` handoff board**.
+> - **Fastest zero-dependency trial: `backend = "command"` (direct local CLI)** — Connects WeChat straight to `claude`, `codex`, `gemini`, `agy`, or `opencode` in 3 minutes with no desktop orchestrator. Ideal for single-thread remote coding, file lookups, and lightweight tasks.
+
 ### 4-Tool Suite Matrix
 
 Each sibling repository is single-purpose and independently installable:
@@ -103,7 +107,7 @@ Want your AI agent to inspect your setup and wire everything automatically? Past
 
 ### 2. Choose Your Backend & Onboarding Mode
 
-**Option A — Orca Multi-Bot Orchestration (Recommended, `backend = "webhook"`):**
+**Option A — Orca Multi-Bot Orchestration (Best for a Long-Term Personal Agent, `backend = "webhook"`):**
 ```sh
 # Mode 1: Attach a single existing Orca bot directly (preserves existing SOUL.md & MEMORY.md)
 wxclaw init --mode single --front-orca-name <your-existing-bot> --sync-soul

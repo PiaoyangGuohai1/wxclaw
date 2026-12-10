@@ -54,6 +54,10 @@ flowchart LR
 | **`command`** *(独立本地 CLI)* | 不装 Orca，直接将微信桥接到本机 `claude`、`codex`、`gemini`、`agy`、`opencode` 或自定义命令 | 原生多轮 `--resume` / `exec resume` + SQLite `agent_sessions` 滚动摘要兜底；支持微信发 `/new` 或 `/reset` 即时重置会话、长按引用历史回复自动续接对应 `thread_key`、后台按 `thread_key` 串行队列（绝不阻塞长轮询与审批卡）、运行期间持续发送微信「正在输入」心跳、严格禁用 `shell=True` 的单遍占位符展开，并默认注入 `WXCLAW_GATE_ENFORCE=1` 激活独立硬门禁。 |
 | **`inbox`** *(本地拉取队列)* | 定时脚本、自定义守护进程或极简离线集成 | 将解密文本与附件路径以 `status="queued"` 存入 `state.db`，任意脚本可通过 `wxclaw inbox --status queued --json` 拉取并用 `wxclaw reply` 回复。 |
 
+> **选型建议**：
+> - **最佳方案（长期个人秘书）：`wxclaw` + [Orca](https://github.com/stablyai/orca)（默认 `backend = "webhook"`）** —— 同样**零 API Key** 直接复用本机已登录的 `claude`、`codex`（ChatGPT 订阅）、`agy` 等 CLI，同时补齐了单 CLI 原生缺失的**长期个人记忆治理（`SOUL.md` / `MEMORY.md` 与公私角色隔离）、多话题并发分流不排队，以及桌面端 `Items` 待办看板与 `Needs you` 双端无缝接力**。
+> - **极简尝鲜（单线程命令行助手）：`backend = "command"` 直连本机 CLI** —— 无需安装桌面编排端，3 分钟即可在微信远程驱动本机 `claude` / `codex` / `gemini` / `agy` / `opencode` 读写工作区与收发文件，适合轻度单会话问答与临时任务。
+
 ### 四仓配套工具矩阵
 
 | 仓库 | 核心职责 | 支持平台 |
@@ -99,7 +103,7 @@ ln -sfn ~/.agents/skills/wxclaw ~/.claude/skills/wxclaw
 
 ### 2. 选择后端与接入模式
 
-**方案 A —— Orca 多 Bot 协同编排（推荐，默认 `backend = "webhook"`）：**
+**方案 A —— Orca 多 Bot 协同编排（最佳长期个人秘书方案，默认 `backend = "webhook"`）：**
 ```sh
 # 模式一：单个存量 Orca Bot 直连（完整保留原有 SOUL.md 与 MEMORY.md 手写正文）
 wxclaw init --mode single --front-orca-name <你已有的Bot名> --sync-soul
