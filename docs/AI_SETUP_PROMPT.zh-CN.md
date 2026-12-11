@@ -40,7 +40,7 @@
 ### 第三步：创建 Orca Webhook 自动化（仅当 `backend = "webhook"` 搭配 Orca 时执行）
 参照 `examples/orca-webhook-pick.json`，先运行 `orca automations trigger-options --bot <前台Bot名>`，再为前台 Bot 创建 Webhook 自动化：
 - `pick` 必须完整包含全部 10 个字段：`body.msg_id`、`body.text`、`body.media_paths`、`body.ref_text`、`body.matched_outbound`、`body.matched_inbound`、`body.ref_unresolved`、`body.recent_outbound`、`body.attachment_errors`、`body.approval_event`
-- `subjectFrom` 设为 `body.sender_id`，`runsIn` 设为 `chat`，`resultsTo` 设为 `none`
+- `subjectFrom` 设为 `body.msg_id`（切勿设为 `body.sender_id`，否则上一条未跑完时连发的下一条消息会被折叠进同一 run 而丢触发），`runsIn` 设为 `chat`，`resultsTo` 设为 `none`
 
 ### 第四步：引导我在终端完成扫码与凭据写入（严禁让我把密钥发进聊天框！）
 **安全红线**：不要让我把 Webhook URL、鉴权 Token 或任何密钥粘贴到聊天窗口。请给出以下命令让我在自己的终端交互运行：

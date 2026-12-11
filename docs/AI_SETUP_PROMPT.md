@@ -41,7 +41,7 @@ Once I confirm:
 If using Orca Webhook mode:
 1. Run `orca automations trigger-options --bot <front-bot>` first, then create the Webhook automation matching `examples/orca-webhook-pick.json`:
    - `pick` MUST include all 10 fields: `body.msg_id`, `body.text`, `body.media_paths`, `body.ref_text`, `body.matched_outbound`, `body.matched_inbound`, `body.ref_unresolved`, `body.recent_outbound`, `body.attachment_errors`, `body.approval_event`
-   - `subjectFrom`: `"body.sender_id"`, `runsIn`: `"chat"`, `resultsTo`: `"none"`
+   - `subjectFrom`: `"body.msg_id"` (never `"body.sender_id"`, which folds follow-up messages sent while a turn is still running into the unfinished run), `runsIn`: `"chat"`, `resultsTo`: `"none"`
 
 ### Step 4: Guide Interactive QR Login & Secret Storage (Zero Secrets in Chat!)
 **Security rule**: NEVER ask me to paste a Webhook URL, auth token, or bot token into chat. Give me the exact commands to run in my own terminal:

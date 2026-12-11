@@ -2,7 +2,7 @@
   "name": "WeChat ClawBot Front Desk",
   "bot": "front-desk",
   "trigger": "webhook",
-  "subjectFrom": "body.sender_id",
+  "subjectFrom": "body.msg_id",
   "runsIn": "chat",
   "resultsTo": "none",
   "pick": [
